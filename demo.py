@@ -10,6 +10,35 @@ import subprocess
 import traceback
 import signal
 
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+SRC_DIR = os.path.join(PROJECT_ROOT, 'src')
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+DEMO_DB = os.path.join('data', 'demo_portfolio.db')
+
+# (symbol, name, type, platform, fallback EUR price if the live fetch fails)
+DEMO_ASSETS = [
+    ('VWCE.DE', 'Vanguard FTSE All-World UCITS ETF', 'etf', 'Trade Republic', 130.0),
+    ('AAPL', 'Apple Inc.', 'stock', 'Interactive Brokers', 210.0),
+    ('MSFT', 'Microsoft Corporation', 'stock', 'Interactive Brokers', 400.0),
+    ('BTC', 'Bitcoin', 'crypto', 'Kraken', 80000.0),
+    ('ETH', 'Ethereum', 'crypto', 'Kraken', 3000.0),
+]
+# (symbol, type, amount, EUR price per unit, fees, date, notes)
+DEMO_TRANSACTIONS = [
+    ('VWCE.DE', 'buy', 20, 105.40, 1.0, '2024-01-15', 'Monthly savings plan'),
+    ('VWCE.DE', 'buy', 15, 112.80, 1.0, '2024-06-14', 'Monthly savings plan'),
+    ('VWCE.DE', 'dividend', 35, 0.45, 0.0, '2024-09-25', 'Quarterly distribution'),
+    ('AAPL', 'buy', 10, 170.00, 4.90, '2024-02-01', None),
+    ('AAPL', 'dividend', 10, 0.23, 0.05, '2024-05-16', None),
+    ('MSFT', 'buy', 5, 380.00, 4.90, '2024-03-10', None),
+    ('MSFT', 'sell', 2, 410.00, 4.90, '2024-11-20', 'Took some profit'),
+    ('BTC', 'buy', 0.05, 42000.00, 5.00, '2024-01-20', None),
+    ('ETH', 'buy', 1.5, 2200.00, 3.00, '2024-02-05', None),
+    ('ETH', 'fee', 1, 2.50, 0.0, '2024-12-31', 'Custody fee'),
+]
+
 def print_banner():
     """Print application banner"""
     print("=" * 75)
@@ -70,9 +99,7 @@ def test_dependencies():
     print("\nTesting Dependencies...")
     
     try:
-        sys.path.append('src')
-        
-        from backend import InvestmentTracker
+        from backend import InvestmentTracker  # noqa: F401
         print("+ Backend module")
         
         from flask import Flask
@@ -99,7 +126,6 @@ def launch_web_interface():
         print("   (Cleaned up old server)")
     
     try:
-        sys.path.append('src')
         from web_frontend import main
         main()
     except Exception as e:
@@ -115,7 +141,7 @@ def run_test_suite():
     print("-" * 50)
     
     try:
-        test_runner = os.path.join('tests', 'run_all_tests.py')
+        test_runner = os.path.join(PROJECT_ROOT, 'tests', 'run_all_tests.py')
         if not os.path.exists(test_runner):
             print("Test runner not found")
             return False
@@ -139,27 +165,42 @@ def run_test_suite():
 
 
 def create_demo_portfolio():
-    """Create a demonstration portfolio"""
-    print("\nCreating Demo Portfolio...")
-    
-    try:
-        demo_script = os.path.join('tests', 'test_comprehensive.py')
-        result = subprocess.run([sys.executable, demo_script], 
-                              capture_output=True, text=True, timeout=120)
-        
-        if result.returncode == 0:
-            print("Demo portfolio created!")
-            print(result.stdout)
+    """Create data/demo_portfolio.db with sample assets and transactions.
+    Select it afterwards in the web UI's database dropdown (bottom of the sidebar).
+    """
+    from backend import InvestmentTracker
+
+    db_path = os.path.join(PROJECT_ROOT, DEMO_DB)
+    print(f"\nCreating demo portfolio in {DEMO_DB} ...")
+    if os.path.exists(db_path):
+        answer = input("   Demo database exists. Recreate it? [y/N]: ").strip().lower()
+        if answer != 'y':
+            print("   Kept existing demo database.")
             return True
+        os.remove(db_path)
+
+    os.makedirs(os.path.dirname(db_path), exist_ok=True)
+    tracker = InvestmentTracker(db_path)
+
+    for symbol, name, asset_type, platform, fallback_price in DEMO_ASSETS:
+        tracker.add_asset(symbol, name, asset_type, platform, fetch_price=False)
+        if tracker.update_single_asset_price(symbol, asset_type):
+            print(f"   + {symbol:8} live price fetched")
         else:
-            print("Demo portfolio creation failed")
-            if result.stderr:
-                print(result.stderr)
+            tracker.update_asset_values_manually(symbol, fallback_price)
+            print(f"   + {symbol:8} offline, using sample price EUR {fallback_price:,.2f}")
+
+    for symbol, tx_type, amount, price, fees, date, notes in DEMO_TRANSACTIONS:
+        if not tracker.add_transaction(symbol, tx_type, amount, price, fees,
+                                       transaction_date=date, notes=notes):
+            print(f"   - Failed: {tx_type} {symbol}: {tracker.last_error}")
             return False
-            
-    except Exception as e:
-        print(f"Demo creation failed: {e}")
-        return False
+
+    tracker.add_to_watchlist('MSFT', 'Watching after partial sell')
+    print(f"Demo portfolio created: {len(DEMO_ASSETS)} assets, {len(DEMO_TRANSACTIONS)} transactions.")
+    print(f"Launch the web interface and pick '{os.path.basename(DEMO_DB)}' in the database dropdown.")
+    return True
+
 
 def main():
     """Main launcher"""
@@ -167,7 +208,7 @@ def main():
     
     if not test_dependencies():
         print("\nMissing dependencies!")
-        print("Run: pip install Flask Flask-CORS pandas yfinance requests")
+        print("Run: pip install -r requirements.txt")
         return 1
     
     print("\n+ Ready!")

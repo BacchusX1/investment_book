@@ -9,11 +9,13 @@ import tempfile
 import os
 import sqlite3
 import datetime
+import time
 from unittest.mock import patch, MagicMock
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
 
+import backend
 from backend import (
     InvestmentTracker,
     VALID_ASSET_TYPES,
@@ -391,8 +393,18 @@ class TestCurrencyConversion(unittest.TestCase):
         self.assertAlmostEqual(self.tracker._convert_to_eur(100.0, None), 100.0)
 
     def test_zero_or_negative(self):
-        self.assertAlmostEqual(self.tracker._convert_to_eur(0.0, 'USD'), 0.0)
-        self.assertAlmostEqual(self.tracker._convert_to_eur(-5.0, 'USD'), 0.0)
+        self.assertIsNone(self.tracker._convert_to_eur(0.0, 'USD'))
+        self.assertIsNone(self.tracker._convert_to_eur(-5.0, 'USD'))
+
+    @patch.object(InvestmentTracker, '_get_exchange_rate', return_value=1.2)
+    def test_pence_converted_to_pounds(self, mock_rate):
+        # London quotes come in GBp (pence): 500p = 5 GBP = 6 EUR at 1.2
+        self.assertAlmostEqual(self.tracker._convert_to_eur(500.0, 'GBp'), 6.0)
+        mock_rate.assert_called_once_with('GBP')
+
+    @patch.object(InvestmentTracker, '_get_exchange_rate', return_value=None)
+    def test_unknown_currency_gives_no_price(self, mock_rate):
+        self.assertIsNone(self.tracker._convert_to_eur(100.0, 'XYZ'))
 
     @patch.object(InvestmentTracker, '_get_exchange_rate', return_value=0.92)
     def test_conversion_with_rate(self, mock_rate):
@@ -414,21 +426,24 @@ class TestCryptoSymbols(unittest.TestCase):
             {'symbol': 'xyz', 'id': 'some-coin'},
         ]
         mock_fetch.return_value = mock_response
-        self.tracker._crypto_symbols_cache = None
+        backend._crypto_cache.update(map=None, timestamp=None)
         result = self.tracker.get_available_crypto_symbols()
         self.assertIn('BTC', result)
         self.assertEqual(result['BTC'], 'bitcoin')  # priority mapping
         self.assertIn('XYZ', result)
 
     def test_uses_cache(self):
-        self.tracker._crypto_symbols_cache = {'BTC': 'bitcoin'}
-        self.tracker._cache_timestamp = datetime.datetime.now()
-        result = self.tracker.get_available_crypto_symbols()
-        self.assertEqual(result, {'BTC': 'bitcoin'})
+        backend._crypto_cache.update(map={'BTC': 'bitcoin'}, timestamp=time.time())
+        try:
+            # A fresh tracker (as created per web request) must reuse the shared cache
+            other = InvestmentTracker(self.db_path)
+            self.assertEqual(other.get_available_crypto_symbols(), {'BTC': 'bitcoin'})
+        finally:
+            backend._crypto_cache.update(map=None, timestamp=None)
 
     @patch.object(InvestmentTracker, '_fetch_with_backoff', return_value=None)
     def test_fallback_on_api_failure(self, mock_fetch):
-        self.tracker._crypto_symbols_cache = None
+        backend._crypto_cache.update(map=None, timestamp=None)
         result = self.tracker.get_available_crypto_symbols()
         self.assertIn('BTC', result)
         self.assertEqual(result['BTC'], 'bitcoin')
@@ -486,6 +501,78 @@ class TestSearch(unittest.TestCase):
     def test_search_crypto(self, mock_crypto):
         results = self.tracker.search_available_assets('BTC', 'crypto')
         self.assertTrue(any(r['symbol'] == 'BTC' for r in results))
+
+
+
+class TestDataIntegrityRegressions(unittest.TestCase):
+    """Regression tests for bugs that silently lost or hid data."""
+
+    def setUp(self):
+        self.tracker, self.db_path = _make_tracker()
+        self.tracker.add_asset('AAPL', 'Apple', 'stock', fetch_price=False)
+
+    def tearDown(self):
+        os.unlink(self.db_path)
+
+    def test_readding_asset_keeps_transactions_and_watchlist(self):
+        self.tracker.add_transaction('AAPL', 'buy', 10, 100.0)
+        self.tracker.add_to_watchlist('AAPL', 'note')
+        self.tracker.update_asset_values_manually('AAPL', 120.0)
+        self.assertTrue(self.tracker.add_asset('AAPL', 'Apple Inc.', 'stock', fetch_price=False))
+        self.assertEqual(len(self.tracker.get_transactions('AAPL')), 1)
+        self.assertTrue(self.tracker.is_in_watchlist('AAPL'))
+        asset = self.tracker.get_asset('AAPL')
+        self.assertEqual(asset['name'], 'Apple Inc.')
+        self.assertAlmostEqual(asset['current_price'], 120.0)
+
+    def test_dividends_and_fees_count_in_pnl(self):
+        self.tracker.add_transaction('AAPL', 'buy', 10, 100.0, fees=5.0)
+        self.tracker.add_transaction('AAPL', 'dividend', 10, 2.0, fees=1.0)   # +19
+        self.tracker.add_transaction('AAPL', 'fee', 1, 3.0)                   # -3
+        self.tracker.update_asset_values_manually('AAPL', 110.0)
+        row = self.tracker.get_portfolio_summary()[0]
+        self.assertAlmostEqual(row['total_invested'], 1005.0)
+        self.assertAlmostEqual(row['dividends'], 19.0)
+        self.assertAlmostEqual(row['other_fees'], 3.0)
+        self.assertAlmostEqual(row['profit_loss'], 1100.0 + 19.0 - 3.0 - 1005.0)
+
+    def test_cannot_delete_buy_needed_by_sell(self):
+        self.tracker.add_transaction('AAPL', 'buy', 10, 100.0)
+        self.tracker.add_transaction('AAPL', 'sell', 5, 110.0)
+        buy = [t for t in self.tracker.get_transactions() if t['transaction_type'] == 'buy'][0]
+        self.assertFalse(self.tracker.delete_transaction(buy['id']))
+        self.assertIn('sells', self.tracker.last_error)
+        self.assertEqual(len(self.tracker.get_transactions()), 2)
+
+    def test_delete_missing_transaction_and_asset_fail(self):
+        self.assertFalse(self.tracker.delete_transaction(9999))
+        self.assertIn('not found', self.tracker.last_error)
+        self.assertFalse(self.tracker.delete_asset('NOPE'))
+        self.assertIn('not found', self.tracker.last_error)
+
+    def test_manual_price_for_missing_asset_fails(self):
+        self.assertFalse(self.tracker.update_asset_values_manually('NOPE', 10.0))
+        self.assertIn('not found', self.tracker.last_error)
+
+    def test_error_message_recorded(self):
+        self.assertFalse(self.tracker.add_transaction('AAPL', 'sell', 1, 100.0))
+        self.assertIn('only 0 held', self.tracker.last_error)
+
+    def test_invalid_and_future_dates_rejected(self):
+        self.assertFalse(self.tracker.add_transaction('AAPL', 'buy', 1, 1.0, transaction_date='20.12.2026'))
+        future = (datetime.date.today() + datetime.timedelta(days=30)).isoformat()
+        self.assertFalse(self.tracker.add_transaction('AAPL', 'buy', 1, 1.0, transaction_date=future))
+        self.assertTrue(self.tracker.add_transaction('AAPL', 'buy', 1, 1.0, transaction_date='2024-01-15'))
+
+    def test_commodity_and_index_symbols_allowed(self):
+        self.assertTrue(self.tracker.add_asset('GC=F', 'Gold', 'commodity', fetch_price=False))
+        self.assertEqual(self.tracker._validate_symbol('^gspc'), '^GSPC')
+
+    def test_fully_sold_position_leaves_portfolio(self):
+        self.tracker.add_transaction('AAPL', 'buy', 0.3, 100.0)
+        self.tracker.add_transaction('AAPL', 'buy', 0.3, 100.0)
+        self.tracker.add_transaction('AAPL', 'sell', 0.6, 100.0)
+        self.assertEqual(self.tracker.get_portfolio_summary(), [])
 
 
 if __name__ == '__main__':

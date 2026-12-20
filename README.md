@@ -6,14 +6,14 @@ Personal investment tracking application with **modern web interface** and multi
 
 ## Features
 
-- 🌐 **Modern Web Interface** - Clean, responsive HTML/CSS/JS frontend
-- 🔍 **Searchable Asset Dropdown** - Find stocks, ETFs, crypto easily
-- 👀 **Watchlist** - Track assets without buying
-- 📊 **Portfolio Analytics** - Charts, P&L tracking, allocation view
-- 💱 **Multi-currency** - Auto-converts to EUR (supports USD, GBP, CHF, JPY)
-- 📈 **Real-time Prices** - Yahoo Finance + CoinGecko APIs
-- 💼 **Transaction Management** - Buy/sell/dividends/fees
-- 🗄️ **Multiple Databases** - Switch between different portfolios
+- **Overview** – portfolio value, invested capital, total return and income at a glance; allocation by asset type and return per position
+- **Asset details** – side panel per asset with price history chart, transactions and all actions
+- **Search** – find stocks, ETFs and funds by name or ticker (Yahoo Finance) and 15,000+ coins (CoinGecko)
+- **Transactions** – buys, sells, dividends and fees, with filters and pagination; returns include dividends and fees
+- **Watchlist** – follow prices without holding
+- **EUR everywhere** – automatic conversion from any quote currency (incl. London pence)
+- **Multiple portfolios** – switch or create SQLite databases from the sidebar
+- **Light & dark theme**, keyboard friendly, responsive down to phone size; no front-end build step or CDN scripts
 
 ## Quick Start
 
@@ -31,21 +31,13 @@ Or use the demo launcher:
 python demo.py  # Choose option 1 for web interface
 ```
 
-## Screenshots
-
-The web interface features:
-- **Dashboard** - Portfolio overview, stats, charts
-- **Assets & Transactions** - Manage assets and view transaction history
-- **Watchlist** - Track assets you're interested in
-- **Database Selector** - Switch between different database files (bottom of sidebar)
-
 ## Supported Assets
 
 | Type | Source | Examples |
 |------|--------|----------|
 | **Stocks** | Yahoo Finance | AAPL, MSFT, GOOGL |
 | **ETFs** | Yahoo Finance | VWCE.DE, SPY, QQQ |
-| **Crypto** | CoinGecko | BTC, ETH, SOL (13,000+ coins) |
+| **Crypto** | CoinGecko | BTC, ETH, SOL (15,000+ coins) |
 | **Bonds** | Yahoo Finance | Various bond tickers |
 | **Commodities** | Yahoo Finance | GC=F (Gold), etc. |
 
@@ -60,7 +52,11 @@ investment_book/
 │   ├── backend.py            # Core logic & database
 │   └── web_frontend.py       # Flask web server
 ├── templates/
-│   └── index.html            # Modern web UI
+│   ├── index.html            # Page markup (app shell, dialogs)
+│   └── _icons.svg            # Lucide icon sprite (inline)
+├── static/
+│   ├── css/app.css           # Design tokens + components (light/dark)
+│   └── js/app.js             # Front-end logic (plain JS, no build)
 ├── docs/
 │   └── handbook.md           # User documentation
 ├── tests/                    # Test suite
@@ -77,11 +73,21 @@ The web interface provides a REST API:
 | `/api/assets` | GET/POST | List/add assets |
 | `/api/watchlist` | GET/POST | List/add to watchlist |
 | `/api/transactions` | GET/POST | List/add transactions |
+| `/api/assets/<symbol>` | DELETE | Delete asset (and its transactions) |
+| `/api/assets/<symbol>/price` | PUT | Set price manually |
+| `/api/watchlist/<symbol>` | DELETE | Remove from watchlist |
+| `/api/transactions/<id>` | DELETE | Delete transaction |
 | `/api/prices/refresh` | POST | Refresh all prices |
-| `/api/search/assets` | GET | Search for assets |
+| `/api/prices/refresh/<symbol>` | POST | Refresh one asset's price |
+| `/api/price-history` | GET | Recorded price history (`?symbol=` optional) |
+| `/api/search/assets` | GET | Search assets by name or ticker |
+| `/api/popular-assets` | GET | Popular assets for quick selection |
 | `/api/databases` | GET | List available databases |
 | `/api/databases/load` | POST | Switch to a different database |
 | `/api/databases/create` | POST | Create a new database |
+
+Failed requests return `{"success": false, "error": "<reason>"}` with HTTP 400 (invalid input),
+404 (not found) or 500.
 
 ## Documentation
 
@@ -90,18 +96,19 @@ See [docs/handbook.md](docs/handbook.md) for detailed usage instructions.
 ## Testing
 
 ```bash
-python demo.py  # Select option 3 for tests
+python -m pytest tests        # or: python demo.py -> option 2
 ```
 
-Or run specific tests:
-```bash
-python tests/test_backend.py
-python -m unittest tests.test_backend
-```
+All external APIs are mocked in the tests, so they run offline.
+
+## Demo Data
+
+`python demo.py` -> option 3 creates `data/demo_portfolio.db` with sample assets and
+transactions. Select it in the database dropdown at the bottom of the sidebar.
 
 ## Troubleshooting
 
-**Web interface won't start**: Install Flask (`pip install Flask Flask-CORS`)
+**Web interface won't start**: Install the dependencies (`pip install -r requirements.txt`)
 **Price updates failing**: Check internet; API rate limits may apply (especially for crypto)
 **Database errors**: Ensure write permissions in the project directory
 

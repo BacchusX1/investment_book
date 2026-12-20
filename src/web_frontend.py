@@ -11,18 +11,19 @@ import logging
 import webbrowser
 from threading import Timer, Lock
 from flask import Flask, render_template, jsonify, request, g
-from flask_cors import CORS
 
-# Import our backend
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from src.backend import InvestmentTracker
+# Import our backend as the top-level module `backend` (same module object that
+# demo.py and the tests use, so patches and caches are shared).
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from backend import InvestmentTracker  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
 app = Flask(__name__,
             template_folder=os.path.join(os.path.dirname(__file__), '..', 'templates'),
             static_folder=os.path.join(os.path.dirname(__file__), '..', 'static'))
-CORS(app)
+# No CORS: the UI is served from this same origin. Allowing all origins would let
+# any website open in the browser read and change the portfolio via this local API.
 
 # Project root directory for database discovery
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -91,6 +92,15 @@ def _safe_error(e: Exception) -> str:
     return msg
 
 
+def _result(tracker: InvestmentTracker, success: bool, fail_status: int = 400, **extra):
+    """Build a JSON response from a backend bool result, including the backend's error."""
+    if success:
+        return jsonify({'success': True, **extra})
+    error = tracker.last_error or 'Operation failed'
+    status = 404 if 'not found' in error.lower() else fail_status
+    return jsonify({'success': False, 'error': _safe_error(Exception(error))}), status
+
+
 def get_tracker() -> InvestmentTracker:
     """Get or create a request-scoped InvestmentTracker instance."""
     if 'tracker' not in g:
@@ -153,8 +163,8 @@ def add_to_watchlist():
         if not symbol:
             return jsonify({'success': False, 'error': 'Symbol is required'}), 400
 
-        success = get_tracker().add_to_watchlist(symbol, notes)
-        return jsonify({'success': success})
+        tracker = get_tracker()
+        return _result(tracker, tracker.add_to_watchlist(symbol, notes))
     except Exception as e:
         return jsonify({'success': False, 'error': _safe_error(e)}), 500
 
@@ -163,8 +173,8 @@ def add_to_watchlist():
 def remove_from_watchlist(symbol):
     """Remove asset from watchlist"""
     try:
-        success = get_tracker().remove_from_watchlist(symbol)
-        return jsonify({'success': success})
+        tracker = get_tracker()
+        return _result(tracker, tracker.remove_from_watchlist(symbol))
     except Exception as e:
         return jsonify({'success': False, 'error': _safe_error(e)}), 500
 
@@ -175,8 +185,9 @@ def get_assets():
     try:
         tracker = get_tracker()
         assets = tracker.get_all_assets()
+        watched = {w['symbol'] for w in tracker.get_watchlist()}
         for asset in assets:
-            asset['in_watchlist'] = tracker.is_in_watchlist(asset['symbol'])
+            asset['in_watchlist'] = asset['symbol'] in watched
         return jsonify({'success': True, 'data': assets})
     except Exception as e:
         return jsonify({'success': False, 'error': _safe_error(e)}), 500
@@ -198,8 +209,12 @@ def add_asset():
         if not all([symbol, name, asset_type]):
             return jsonify({'success': False, 'error': 'Symbol, name, and asset_type are required'}), 400
 
-        success = get_tracker().add_asset(symbol, name, asset_type, platform)
-        return jsonify({'success': success})
+        tracker = get_tracker()
+        if not tracker.add_asset(symbol, name, asset_type, platform, fetch_price=False):
+            return _result(tracker, False)
+        symbol = symbol.strip().upper()
+        price_updated = tracker.update_single_asset_price(symbol, asset_type)
+        return jsonify({'success': True, 'symbol': symbol, 'price_updated': price_updated})
     except Exception as e:
         return jsonify({'success': False, 'error': _safe_error(e)}), 500
 
@@ -208,8 +223,8 @@ def add_asset():
 def delete_asset(symbol):
     """Delete an asset"""
     try:
-        success = get_tracker().delete_asset(symbol)
-        return jsonify({'success': success})
+        tracker = get_tracker()
+        return _result(tracker, tracker.delete_asset(symbol))
     except Exception as e:
         return jsonify({'success': False, 'error': _safe_error(e)}), 500
 
@@ -224,11 +239,11 @@ def update_asset_price(symbol):
 
         price = data.get('price')
 
-        if price is None or not isinstance(price, (int, float)) or price <= 0:
+        if isinstance(price, bool) or not isinstance(price, (int, float)) or price <= 0:
             return jsonify({'success': False, 'error': 'Valid positive price is required'}), 400
 
-        success = get_tracker().update_asset_values_manually(symbol, price)
-        return jsonify({'success': success})
+        tracker = get_tracker()
+        return _result(tracker, tracker.update_asset_values_manually(symbol, price))
     except Exception as e:
         return jsonify({'success': False, 'error': _safe_error(e)}), 500
 
@@ -271,11 +286,12 @@ def add_transaction():
         except (TypeError, ValueError):
             return jsonify({'success': False, 'error': 'Amount, price, and fees must be numbers'}), 400
 
-        success = get_tracker().add_transaction(
+        tracker = get_tracker()
+        success = tracker.add_transaction(
             asset_symbol, transaction_type, amount, price_per_unit,
             fees, platform, transaction_date, notes
         )
-        return jsonify({'success': success})
+        return _result(tracker, success)
     except Exception as e:
         return jsonify({'success': False, 'error': _safe_error(e)}), 500
 
@@ -284,8 +300,8 @@ def add_transaction():
 def delete_transaction(transaction_id):
     """Delete a transaction"""
     try:
-        success = get_tracker().delete_transaction(transaction_id)
-        return jsonify({'success': success})
+        tracker = get_tracker()
+        return _result(tracker, tracker.delete_transaction(transaction_id))
     except Exception as e:
         return jsonify({'success': False, 'error': _safe_error(e)}), 500
 
@@ -311,14 +327,15 @@ def refresh_single_price(symbol):
     """Refresh price for a single asset"""
     try:
         tracker = get_tracker()
-        assets = tracker.get_all_assets()
-        asset = next((a for a in assets if a['symbol'] == symbol.upper()), None)
+        asset = tracker.get_asset(symbol)
 
         if not asset:
             return jsonify({'success': False, 'error': 'Asset not found'}), 404
 
-        success = tracker.update_single_asset_price(symbol.upper(), asset['asset_type'])
-        return jsonify({'success': success})
+        if tracker.update_single_asset_price(asset['symbol'], asset['asset_type']):
+            return jsonify({'success': True, 'price': tracker.get_asset(asset['symbol'])['current_price']})
+        return jsonify({'success': False,
+                        'error': _safe_error(Exception(tracker.last_error or 'Price update failed'))}), 502
     except Exception as e:
         return jsonify({'success': False, 'error': _safe_error(e)}), 500
 
@@ -350,18 +367,6 @@ def get_popular_assets():
         return jsonify({'success': False, 'error': _safe_error(e)}), 500
 
 
-@app.route('/api/crypto-symbols', methods=['GET'])
-def get_crypto_symbols():
-    """Get all available crypto symbols"""
-    try:
-        crypto_map = get_tracker().get_available_crypto_symbols()
-        cryptos = [{'symbol': sym, 'name': name.replace('-', ' ').title(), 'asset_type': 'crypto'}
-                   for sym, name in crypto_map.items()]
-        return jsonify({'success': True, 'data': cryptos})
-    except Exception as e:
-        return jsonify({'success': False, 'error': _safe_error(e)}), 500
-
-
 @app.route('/api/price-history', methods=['GET'])
 def get_price_history():
     """Get price history"""
@@ -381,6 +386,7 @@ def list_databases():
     try:
         db_files = []
         current = _get_current_db_name()
+        get_tracker()  # make sure the current database file exists so it is listed
 
         # Check project root
         for db_path in glob.glob(os.path.join(PROJECT_ROOT, '*.db')):
@@ -410,12 +416,6 @@ def list_databases():
         return jsonify({'success': False, 'error': _safe_error(e)}), 500
 
 
-@app.route('/api/databases/current', methods=['GET'])
-def get_current_database():
-    """Get the currently loaded database"""
-    return jsonify({'success': True, 'data': {'name': _get_current_db_name()}})
-
-
 @app.route('/api/databases/load', methods=['POST'])
 def load_database():
     """Load a different database file"""
@@ -436,7 +436,7 @@ def load_database():
 
         # Validate it's actually a database by trying to open it
         try:
-            test_tracker = InvestmentTracker(db_path)
+            InvestmentTracker(db_path)
         except Exception:
             return jsonify({'success': False, 'error': 'Invalid database file'}), 400
 

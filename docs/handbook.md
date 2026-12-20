@@ -1,313 +1,194 @@
-# Investment Portfolio Tracker - User Handbook
+# Investment Portfolio Tracker – User Handbook
 
-A comprehensive guide to using the Investment Portfolio Tracker application.
-
-## Table of Contents
-
-1. [Getting Started](#getting-started)
-2. [Dashboard Overview](#dashboard-overview)
-3. [Managing Assets](#managing-assets)
-4. [Recording Transactions](#recording-transactions)
-5. [Using the Watchlist](#using-the-watchlist)
-6. [Database Management](#database-management)
-7. [Server Management](#server-management)
+1. [Getting started](#getting-started)
+2. [The interface](#the-interface)
+3. [Assets](#assets)
+4. [Transactions](#transactions)
+5. [Watchlist](#watchlist)
+6. [Databases](#databases)
+7. [Server management](#server-management)
 8. [Troubleshooting](#troubleshooting)
 
 ---
 
-## Getting Started
-
-### Installation
-
-1. Clone the repository:
-   ```bash
-   git clone https://github.com/BacchusX1/investment_book.git
-   cd investment_book
-   ```
-
-2. Install dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-3. Launch the application:
-   ```bash
-   python demo.py
-   ```
-
-4. Select option `[1]` to launch the web interface. Your browser will open automatically to `http://127.0.0.1:5000`.
-
-### First Run
-
-On first run, an empty database (`my_assets.db`) is created. You can start by:
-- Adding assets to track
-- Recording buy transactions
-- Adding items to your watchlist
-
----
-
-## Dashboard Overview
-
-The **Dashboard** is your portfolio home page, showing:
-
-### Stats Cards
-- **Total Value**: Current portfolio value in EUR
-- **Total P&L**: Profit/Loss across all holdings
-- **Holdings**: Number of unique assets
-- **Total Invested**: Sum of all buy transactions
-
-### Charts
-- **Allocation Chart**: Pie chart showing portfolio distribution by asset
-- **Performance Chart**: Line chart showing portfolio value over time
-
-### Portfolio Table
-Lists all your assets with:
-- Symbol and name
-- Current price
-- Quantity held
-- Current value
-- Profit/Loss (amount and percentage)
-- Actions (refresh price, delete)
-
-### Quick Actions
-- **Refresh Prices**: Update all asset prices from Yahoo Finance/CoinGecko
-- **Add Asset**: Add a new asset to your portfolio
-
----
-
-## Managing Assets
-
-### Adding an Asset
-
-1. Click **Add Asset** button
-2. In the search box, type the asset name or symbol
-3. Select from the dropdown:
-   - **Stocks/ETFs**: Searched via Yahoo Finance (e.g., AAPL, MSFT, VWCE.DE)
-   - **Crypto**: Searched via CoinGecko (e.g., BTC, ETH, SOL)
-4. The asset type and name are auto-filled
-5. Optionally add a platform (e.g., "Coinbase", "Trade Republic")
-6. Click **Add Asset**
-
-### Supported Asset Types
-
-| Type | Example Symbols | Data Source |
-|------|-----------------|-------------|
-| Stock | AAPL, MSFT, GOOGL | Yahoo Finance |
-| ETF | VWCE.DE, SPY, QQQ | Yahoo Finance |
-| Crypto | BTC, ETH, SOL | CoinGecko |
-| Bond | Various | Yahoo Finance |
-| Commodity | GC=F (Gold) | Yahoo Finance |
-
-### Deleting an Asset
-
-1. Find the asset in the Portfolio table
-2. Click the **trash icon** in the Actions column
-3. Confirm deletion
-
-> **Warning**: Deleting an asset also removes all associated transactions.
-
-### Refreshing Prices
-
-- **All assets**: Click **Refresh Prices** button in the header
-- **Single asset**: Click the **refresh icon** next to an asset in the table
-
-Prices are automatically converted to EUR using current exchange rates.
-
----
-
-## Recording Transactions
-
-### Adding a Transaction
-
-1. Go to **Assets & Transactions** page (click in sidebar)
-2. Click **Add Transaction**
-3. Fill in the form:
-   - **Asset**: Select from your existing assets
-   - **Type**: Buy, Sell, Dividend, or Fee
-   - **Amount**: Number of units
-   - **Price per Unit**: Price at time of transaction (in EUR)
-   - **Fees**: Any transaction fees
-   - **Date**: Transaction date
-   - **Notes**: Optional notes
-4. Click **Add Transaction**
-
-### Transaction Types
-
-| Type | Description | Effect on Holdings |
-|------|-------------|-------------------|
-| **Buy** | Purchase of asset | Increases quantity |
-| **Sell** | Sale of asset | Decreases quantity |
-| **Dividend** | Dividend payment | No effect on quantity |
-| **Fee** | Platform/transaction fee | No effect on quantity |
-
-### Viewing Transaction History
-
-The transaction table shows:
-- Date
-- Asset symbol
-- Type (color-coded)
-- Amount
-- Price per unit
-- Total value
-- Fees
-- Notes
-
-You can filter transactions by asset using the dropdown filter.
-
-### Deleting a Transaction
-
-Click the **trash icon** next to any transaction to delete it. This will recalculate your portfolio holdings.
-
----
-
-## Using the Watchlist
-
-The **Watchlist** lets you track assets you're interested in without buying them.
-
-### Adding to Watchlist
-
-**Method 1**: From the Watchlist page
-1. Go to **Watchlist** page
-2. Click **Add to Watchlist**
-3. Search and select an asset
-4. Add optional notes
-5. Click **Add**
-
-**Method 2**: From the Portfolio table
-- Click the **eye icon** next to any asset to add/remove from watchlist
-
-### Watchlist Features
-
-- View current prices of watched assets
-- See price changes
-- One-click to add to portfolio
-- Remove items when no longer interested
-
----
-
-## Database Management
-
-The application supports multiple database files, allowing you to maintain separate portfolios.
-
-### Switching Databases
-
-1. Look at the **bottom of the sidebar** for the Database selector
-2. Click the dropdown to see available databases
-3. Select a different database to switch
-4. All data (portfolio, transactions, watchlist) will reload
-
-### Creating a New Database
-
-1. Click the **+** button next to the database dropdown
-2. Enter a name for the new database (e.g., "retirement_portfolio")
-3. Click **Create**
-4. The app switches to the new empty database
-
-### Database Location
-
-Databases are stored as SQLite files (`.db`) in the project root directory:
-- `my_assets.db` - Default database
-- `comprehensive_demo.db` - Demo database with sample data
-- Any custom databases you create
-
----
-
-## Server Management
-
-The web interface runs on a Flask server. Here's how to manage it:
-
-### Starting the Server
+## Getting started
 
 ```bash
+git clone https://github.com/BacchusX1/investment_book.git
 cd investment_book
-python demo.py
-# Select option [1] to launch
+pip install -r requirements.txt
+python demo.py        # option 1 launches the web interface
 ```
 
-The server runs at `http://127.0.0.1:5000`.
+Your browser opens `http://127.0.0.1:5000`. On first run an empty database (`my_assets.db`)
+is created. The empty screens show a button for the next step: add an asset, then record what
+you bought.
 
-### Stopping the Server
+Want sample data first? `python demo.py` → option 3 creates `data/demo_portfolio.db`;
+pick **demo_portfolio** in the database selector at the bottom of the sidebar.
 
-**If running in foreground**: Press `Ctrl+C`
+---
 
-**If running in background**:
+## The interface
+
+| Area | What it does |
+|------|--------------|
+| **Sidebar** | Pages (Overview, Assets, Transactions, Watchlist) with item counts, the database selector and the light/dark switch. On small screens it opens from the menu button. |
+| **Top bar** | Page title, when prices were last updated, and the main actions: **Refresh prices**, **+ Asset**, **+ Transaction** (or **Add to watchlist** on the Watchlist page). |
+| **Asset details** | Click any asset row (or a bar in *Return by position*) to open a side panel with its numbers, price history, transactions and all actions for that asset. |
+
+Pages have their own address (`#/assets`, `#/transactions` …), so the browser's back button
+and bookmarks work. The theme follows your system setting until you switch it; the choice is remembered.
+
+### Overview
+
+- **Portfolio value** – current value of everything you hold
+- **Invested** – what you put in: buys incl. fees minus sale proceeds
+- **Total return** – value + dividends − standalone fees − invested, in € and %
+- **Income** – dividends minus standalone fees
+- **Allocation** – value by asset type, with amounts and percentages
+- **Return by position** – return in % for your largest positions (hover for the € amount)
+- **Holdings** – all current positions; sortable by any column
+
+If a position has no price, a yellow notice lists it: its value and return show *n/a* until
+you refresh prices or set the price manually.
+
+---
+
+## Assets
+
+### Adding an asset
+
+1. Click **+ Asset**
+2. Type a name or ticker in **Search**, e.g. *Apple*, *VWCE*, *BTC*. Use the arrow keys and Enter, or click a result:
+   - Stocks, ETFs, funds and futures come from Yahoo Finance (with the exchange shown)
+   - Crypto comes from CoinGecko
+3. Symbol, name and type are filled in. Add a platform if you like (e.g. *Trade Republic*)
+4. Click **Add asset**. The price is fetched right away and the **Add transaction** form opens
+   so you can record the purchase. Tick **Add to watchlist** instead if you only want to follow it.
+
+| Type | Example symbols | Price source |
+|------|-----------------|--------------|
+| Stock | AAPL, MSFT, VOD.L | Yahoo Finance |
+| ETF | VWCE.DE, IWDA.AS, SPY | Yahoo Finance |
+| Crypto | BTC, ETH, SOL | CoinGecko |
+| Bond | various | Yahoo Finance |
+| Commodity | GC=F (gold) | Yahoo Finance |
+
+Use the exchange suffix for European listings (e.g. `VWCE.DE` for Xetra). All prices are
+converted to EUR; London prices quoted in pence are handled correctly.
+
+Re-adding an asset that already exists only updates its name, type and platform – its
+transactions are kept.
+
+### Prices
+
+- **All assets**: **Refresh prices** in the top bar
+- **One asset**: open its details → **Refresh**
+- **Manually**: open its details → **Set price** (useful for unlisted assets). Kept until the next successful refresh.
+
+Every refresh is recorded, so the **Price history** chart in the details panel grows over time
+(kept for 365 days).
+
+### Deleting an asset
+
+Open its details → trash icon → confirm. This also deletes its transactions and price history.
+
+---
+
+## Transactions
+
+### Adding a transaction
+
+Click **+ Transaction** (or **+** on an asset row, or **Transaction** in the asset details), then:
+
+1. Pick the type: **Buy**, **Sell**, **Dividend** or **Fee**
+2. Choose the asset and the date (today by default, no future dates)
+3. Enter quantity and price per unit in EUR. The current price is filled in for buys and sells.
+4. Optionally add fees, platform and notes
+5. The box at the bottom shows what you pay or receive. Click **Add transaction**.
+
+| Type | Quantity × price means | Effect |
+|------|------------------------|--------|
+| **Buy** | units bought × price | increases quantity |
+| **Sell** | units sold × price | decreases quantity – you can't sell more than you hold |
+| **Dividend** | shares held × dividend per share (for a lump sum enter 1 × total) | no quantity change; adds to return |
+| **Fee** | e.g. 1 × custody fee | no quantity change; reduces return |
+
+**How return is calculated** (per asset):
+
+```
+Invested = buys (incl. fees) − sell proceeds (after fees)
+Return   = current value + dividends (after fees) − standalone fees − invested
+```
+
+### History
+
+The **Transactions** page lists everything, newest first, 25 per page. Filter by asset and
+type; hover the note icon to read a note. The **Total** column shows the cash effect
+(money out is negative, money in positive). Each asset's details panel also lists its transactions.
+
+### Deleting a transaction
+
+Click the trash icon and confirm. You can't delete a buy that later sells depend on – delete
+those sells first.
+
+---
+
+## Watchlist
+
+Follow prices of assets you don't own (yet).
+
+- **Add**: **Add to watchlist** on the Watchlist page, or the eye icon on the Assets page / in the asset details
+- **Remove**: the crossed-out eye on the Watchlist page, or the highlighted eye icon elsewhere
+- **Buy**: the **+** on a watchlist row opens the transaction form for that asset
+
+---
+
+## Databases
+
+Each database is a separate portfolio (an SQLite `.db` file).
+
+- **Switch**: the selector at the bottom of the sidebar
+- **Create**: the **+** next to it; the app switches to the new, empty database
+
+Files live in the project root or in `data/`:
+- `my_assets.db` – default
+- `data/demo_portfolio.db` – demo data (`python demo.py` → option 3)
+
+---
+
+## Server management
+
 ```bash
-# Kill by port
+python demo.py          # option 1, or: python src/web_frontend.py
+```
+
+The server runs at `http://127.0.0.1:5000`. Stop it with `Ctrl+C`; if it runs in the background:
+
+```bash
 kill $(lsof -t -i:5000)
-
-# Or kill by process name
-pkill -f "python.*demo.py"
-```
-
-### Checking if Server is Running
-
-```bash
-# Check process
-ps aux | grep python | grep demo
-
-# Check port
-lsof -i :5000
-```
-
-### Development Mode
-
-For auto-reload when code changes:
-```bash
-FLASK_DEBUG=1 python -c "from src.web_frontend import main; main()"
 ```
 
 ---
 
 ## Troubleshooting
 
-### Web interface won't load
+**Interface won't load** – check the server is running (`lsof -i :5000`), restart it, then reload the page.
 
-1. Check if server is running: `lsof -i :5000`
-2. Kill any stale processes: `kill $(lsof -t -i:5000)`
-3. Restart: `python demo.py`
+**No price for an asset** – check the symbol (exchange suffix, e.g. `.DE`), wait a minute if
+CoinGecko rate-limited you, or set the price manually in the asset details.
 
-### Database selector not visible
+**Old interface after an update** – restart the server and hard-refresh the browser (`Ctrl+Shift+R`).
 
-1. Kill old server process
-2. Restart the application
-3. Hard refresh browser: `Ctrl+Shift+R`
+**Database errors** – make sure the project folder is writable and don't edit the `.db` file
+while the server is running.
 
-### Price updates failing
+### Keyboard
 
-- **Rate limits**: CoinGecko free tier limits requests. Wait a minute and try again.
-- **Network issues**: Check your internet connection
-- **Invalid symbol**: Verify the asset symbol is correct
-
-### "Input/Output Error" when adding assets
-
-This was fixed in the latest version. If you see this:
-1. Update to latest code
-2. Restart the server
-
-### Database errors
-
-- Ensure write permissions in the project directory
-- Check disk space
-- Don't open the `.db` file while the server is running
-
-### Browser shows old interface
-
-1. Hard refresh: `Ctrl+Shift+R`
-2. Clear browser cache
-3. Try incognito mode
-4. Make sure you restarted the server after code changes
-
----
-
-## Keyboard Shortcuts
-
-| Shortcut | Action |
-|----------|--------|
-| `Ctrl+Shift+R` | Hard refresh (bypass cache) |
-| `Escape` | Close modal dialogs |
-
----
-
-## Support
-
-For issues and feature requests, please open an issue on the GitHub repository.
+| Key | Action |
+|-----|--------|
+| `Tab` / `Shift+Tab` | Move between controls; table rows are focusable |
+| `Enter` / `Space` on a row | Open asset details |
+| `↑` `↓` `Enter` in Search | Choose a search result |
+| `Escape` | Close the dialog, details panel or search results |

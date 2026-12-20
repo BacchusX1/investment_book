@@ -2,13 +2,12 @@
 
 # Web Framework
 Flask>=3.0.0
-Flask-CORS>=4.0.0
 
 # HTTP Requests
 requests>=2.28.0
 
 # Financial Data APIs
-yfinance>=0.2.0
+yfinance>=0.2.54  # yf.Search is used for asset search
 
 # Data Processing & Analysis
 pandas>=2.0.0

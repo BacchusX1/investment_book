@@ -30,9 +30,12 @@ MAX_SYMBOL_LENGTH = 20
 MAX_NAME_LENGTH = 100
 MAX_PLATFORM_LENGTH = 100
 MAX_NOTES_LENGTH = 500
-SYMBOL_PATTERN = re.compile(r'^[A-Za-z0-9._\-]{1,20}$')
+# Letters, digits and . _ - = ^ (covers e.g. VWCE.DE, BTC-USD, GC=F, ^GSPC)
+SYMBOL_PATTERN = re.compile(r'^[A-Za-z0-9._\-=^]{1,20}$')
 PRICE_HISTORY_RETENTION_DAYS = 365
 CRYPTO_CACHE_TTL_SECONDS = 3600
+FX_CACHE_TTL_SECONDS = 900
+HOLDINGS_EPSILON = 1e-9
 
 # Fallback exchange rates (approximate, used only when API fails)
 FALLBACK_RATES = {
@@ -41,6 +44,19 @@ FALLBACK_RATES = {
     'CHF': 1.05,
     'JPY': 0.0061,
 }
+
+# Quote currencies reported in minor units (pence, cents): major currency and divisor
+MINOR_UNIT_CURRENCIES = {
+    'GBp': ('GBP', 100.0),
+    'GBX': ('GBP', 100.0),
+    'ZAc': ('ZAR', 100.0),
+    'ILA': ('ILS', 100.0),
+}
+
+# Process-wide caches. A new InvestmentTracker is created for every web request,
+# so per-instance caches would be thrown away immediately.
+_crypto_cache: Dict[str, object] = {'map': None, 'timestamp': None}
+_fx_cache: Dict[str, Tuple[float, float]] = {}
 
 PRIORITY_CRYPTO_MAPPING = {
     'BTC': 'bitcoin',
@@ -71,9 +87,15 @@ PRIORITY_CRYPTO_MAPPING = {
 class InvestmentTracker:
     def __init__(self, db_path: str = "my_assets.db"):
         self.db_path = db_path
-        self._crypto_symbols_cache: Optional[Dict[str, str]] = None
-        self._cache_timestamp: Optional[datetime.datetime] = None
+        # Human-readable reason for the last failed operation (shown in the UI)
+        self.last_error: Optional[str] = None
         self.initialize_database()
+
+    def _fail(self, message: str) -> bool:
+        """Record an error message for the caller and return False."""
+        self.last_error = message
+        safe_print(f"Error: {message}")
+        return False
 
     # ============== Database Setup ==============
 
@@ -159,7 +181,7 @@ class InvestmentTracker:
         if len(symbol) > MAX_SYMBOL_LENGTH:
             raise ValueError(f"Symbol must be at most {MAX_SYMBOL_LENGTH} characters")
         if not SYMBOL_PATTERN.match(symbol):
-            raise ValueError("Symbol may only contain letters, digits, dots, hyphens, and underscores")
+            raise ValueError("Symbol may only contain letters, digits and . _ - = ^")
         return symbol
 
     def _validate_name(self, name: str) -> str:
@@ -201,55 +223,63 @@ class InvestmentTracker:
             raise ValueError(f"Notes must be at most {MAX_NOTES_LENGTH} characters")
         return notes if notes else None
 
+    def _validate_date(self, date_str: Optional[str]) -> str:
+        """Validate an ISO date / datetime string. Defaults to now."""
+        if not date_str:
+            return datetime.datetime.now().isoformat(timespec='seconds')
+        try:
+            parsed = datetime.datetime.fromisoformat(str(date_str).strip())
+        except ValueError:
+            raise ValueError("Date must be in YYYY-MM-DD format")
+        if parsed > datetime.datetime.now() + datetime.timedelta(days=1):
+            raise ValueError("Transaction date cannot be in the future")
+        return str(date_str).strip()
+
     # ============== Currency Conversion ==============
 
     def _get_exchange_rate(self, currency: str) -> Optional[float]:
-        """Get the exchange rate from a given currency to EUR.
-        Returns the multiplier to convert from currency to EUR, or None on failure.
+        """Get the multiplier that converts an amount in `currency` to EUR.
+        Returns None when no rate can be determined (never guesses a currency).
         """
         if not currency or currency.upper() == 'EUR':
             return 1.0
-
         currency = currency.upper()
-        conversion_pairs = {
-            'USD': 'EURUSD=X',
-            'GBP': 'EURGBP=X',
-            'CHF': 'EURCHF=X',
-            'JPY': 'EURJPY=X',
-        }
 
-        pair = conversion_pairs.get(currency, 'EURUSD=X')
-        if currency not in conversion_pairs:
-            safe_print(f"Unknown currency {currency}, assuming USD")
+        cached = _fx_cache.get(currency)
+        if cached and time.time() - cached[1] < FX_CACHE_TTL_SECONDS:
+            return cached[0]
 
         try:
-            eur_rate_ticker = yf.Ticker(pair)
-            eur_rate_hist = eur_rate_ticker.history(period="1d")
-            if not eur_rate_hist.empty:
-                exchange_rate = eur_rate_hist['Close'].iloc[-1]
+            hist = yf.Ticker(f'EUR{currency}=X').history(period="5d")
+            if not hist.empty:
+                exchange_rate = hist['Close'].iloc[-1]
                 if exchange_rate and exchange_rate > 0:
-                    # For all EUR-based pairs, divide the original price by the rate
-                    return 1.0 / exchange_rate
+                    rate = 1.0 / float(exchange_rate)
+                    _fx_cache[currency] = (rate, time.time())
+                    return rate
         except Exception as e:
             safe_print(f"Exchange rate fetch failed for {currency}: {e}")
 
-        # Fallback to approximate rates
-        fallback = FALLBACK_RATES.get(currency, FALLBACK_RATES['USD'])
-        safe_print(f"Using fallback conversion rate for {currency}: {fallback}")
+        fallback = FALLBACK_RATES.get(currency)
+        if fallback is not None:
+            safe_print(f"Using fallback conversion rate for {currency}: {fallback}")
+        else:
+            safe_print(f"No exchange rate available for {currency}")
         return fallback
 
-    def _convert_to_eur(self, price: float, currency: Optional[str]) -> float:
-        """Convert a price from the given currency to EUR."""
+    def _convert_to_eur(self, price: float, currency: Optional[str]) -> Optional[float]:
+        """Convert a price from the given quote currency to EUR (None if impossible)."""
         if price is None or price <= 0:
-            return 0.0
+            return None
+        if currency in MINOR_UNIT_CURRENCIES:
+            currency, divisor = MINOR_UNIT_CURRENCIES[currency]
+            price = price / divisor
         if not currency or currency.upper() == 'EUR':
-            return price
+            return float(price)
         rate = self._get_exchange_rate(currency)
         if rate is None:
-            return price
-        converted = price * rate
-        safe_print(f"Converted from {currency} to EUR: {price:.2f} -> EUR {converted:.2f}")
-        return converted
+            return None
+        return float(price) * rate
 
     # ============== API Helpers ==============
 
@@ -281,33 +311,53 @@ class InvestmentTracker:
 
     # ============== Asset Operations ==============
 
-    def add_asset(self, symbol: str, name: str, asset_type: str, platform: str = None) -> bool:
-        """Add a new asset to the database."""
+    def add_asset(self, symbol: str, name: str, asset_type: str, platform: str = None,
+                  fetch_price: bool = True) -> bool:
+        """Add a new asset, or update name/type/platform of an existing one.
+        Existing transactions, price and watchlist entry are kept.
+        """
+        self.last_error = None
         try:
             symbol = self._validate_symbol(symbol)
             name = self._validate_name(name)
             asset_type = self._validate_asset_type(asset_type)
             platform = self._validate_platform(platform)
         except ValueError as e:
-            safe_print(f"Validation error adding asset: {e}")
-            return False
+            return self._fail(str(e))
 
         try:
             conn = self._get_connection()
             cursor = conn.cursor()
+            # Upsert: INSERT OR REPLACE would delete the old row and cascade-delete
+            # all of the asset's transactions, history and watchlist entry.
             cursor.execute('''
-                INSERT OR REPLACE INTO assets (symbol, name, asset_type, platform)
+                INSERT INTO assets (symbol, name, asset_type, platform)
                 VALUES (?, ?, ?, ?)
+                ON CONFLICT(symbol) DO UPDATE SET
+                    name = excluded.name,
+                    asset_type = excluded.asset_type,
+                    platform = COALESCE(excluded.platform, assets.platform)
             ''', (symbol, name, asset_type, platform))
             conn.commit()
             conn.close()
-
-            # Update price immediately after adding
-            self.update_single_asset_price(symbol, asset_type)
-            return True
         except Exception as e:
-            safe_print(f"Error adding asset: {e}")
-            return False
+            return self._fail(f"Could not save asset {symbol}: {e}")
+
+        if fetch_price:
+            self.update_single_asset_price(symbol, asset_type)
+        return True
+
+    def get_asset(self, symbol: str) -> Optional[Dict]:
+        """Get a single asset by symbol, or None."""
+        try:
+            symbol = self._validate_symbol(symbol)
+        except ValueError:
+            return None
+        conn = self._get_connection()
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM assets WHERE symbol = ?", (symbol,)).fetchone()
+        conn.close()
+        return dict(row) if row else None
 
     def get_all_assets(self) -> List[Dict]:
         """Get all assets in the database."""
@@ -319,11 +369,13 @@ class InvestmentTracker:
 
     def delete_asset(self, symbol: str) -> bool:
         """Delete an asset and all its related data atomically."""
+        self.last_error = None
         try:
             symbol = self._validate_symbol(symbol)
         except ValueError as e:
-            safe_print(f"Validation error: {e}")
-            return False
+            return self._fail(str(e))
+        if self.get_asset(symbol) is None:
+            return self._fail(f"Asset {symbol} not found")
 
         try:
             conn = self._get_connection()
@@ -342,8 +394,7 @@ class InvestmentTracker:
             conn.close()
             return True
         except Exception as e:
-            safe_print(f"Error deleting asset {symbol}: {e}")
-            return False
+            return self._fail(f"Could not delete asset {symbol}: {e}")
 
     # ============== Transaction Operations ==============
 
@@ -362,28 +413,26 @@ class InvestmentTracker:
                         price_per_unit: float, fees: float = 0.0, platform: str = None,
                         transaction_date: str = None, notes: str = None) -> bool:
         """Add a transaction to the database with full validation."""
+        self.last_error = None
         try:
             asset_symbol = self._validate_symbol(asset_symbol)
             transaction_type = self._validate_transaction_type(transaction_type)
             platform = self._validate_platform(platform)
             notes = self._validate_notes(notes)
+            transaction_date = self._validate_date(transaction_date)
         except ValueError as e:
-            safe_print(f"Validation error: {e}")
-            return False
+            return self._fail(str(e))
 
-        if not isinstance(amount, (int, float)) or amount <= 0:
-            safe_print(f"Error: Amount must be positive, got {amount}")
-            return False
+        if isinstance(amount, bool) or not isinstance(amount, (int, float)) or amount <= 0:
+            return self._fail(f"Amount must be positive, got {amount}")
 
-        if not isinstance(price_per_unit, (int, float)) or price_per_unit <= 0:
-            safe_print(f"Error: Price per unit must be positive, got {price_per_unit}")
-            return False
+        if isinstance(price_per_unit, bool) or not isinstance(price_per_unit, (int, float)) or price_per_unit <= 0:
+            return self._fail(f"Price per unit must be positive, got {price_per_unit}")
 
         if fees is None:
             fees = 0.0
-        if not isinstance(fees, (int, float)) or fees < 0:
-            safe_print(f"Error: Fees must be non-negative, got {fees}")
-            return False
+        if isinstance(fees, bool) or not isinstance(fees, (int, float)) or fees < 0:
+            return self._fail(f"Fees must be non-negative, got {fees}")
 
         try:
             conn = self._get_connection()
@@ -392,21 +441,17 @@ class InvestmentTracker:
             # Validate that the asset exists
             cursor.execute("SELECT symbol FROM assets WHERE symbol = ?", (asset_symbol,))
             if not cursor.fetchone():
-                safe_print(f"Error: Asset {asset_symbol} does not exist. Please add the asset first.")
                 conn.close()
-                return False
+                return self._fail(f"Asset {asset_symbol} does not exist. Please add the asset first.")
 
             # Validate sell does not exceed holdings
             if transaction_type == 'sell':
                 current_holdings = self._get_current_holdings(cursor, asset_symbol)
-                if amount > current_holdings + 1e-9:  # small epsilon for float comparison
-                    safe_print(f"Error: Cannot sell {amount} of {asset_symbol}, only {current_holdings:.8f} held")
+                if amount > current_holdings + HOLDINGS_EPSILON:
                     conn.close()
-                    return False
+                    return self._fail(f"Cannot sell {amount:g} {asset_symbol}: only {current_holdings:g} held")
 
             total_value = amount * price_per_unit
-            if transaction_date is None:
-                transaction_date = datetime.datetime.now().isoformat()
 
             cursor.execute('''
                 INSERT INTO transactions
@@ -418,8 +463,7 @@ class InvestmentTracker:
             conn.close()
             return True
         except Exception as e:
-            safe_print(f"Error adding transaction: {e}")
-            return False
+            return self._fail(f"Could not save transaction: {e}")
 
     def get_transactions(self, asset_symbol: str = None) -> List[Dict]:
         """Get all transactions or transactions for a specific asset."""
@@ -448,17 +492,34 @@ class InvestmentTracker:
         return df.to_dict('records') if not df.empty else []
 
     def delete_transaction(self, transaction_id: int) -> bool:
-        """Delete a specific transaction by ID."""
+        """Delete a specific transaction by ID.
+        Refuses to delete a buy if that would leave more sold than bought.
+        """
+        self.last_error = None
         try:
             conn = self._get_connection()
             cursor = conn.cursor()
+            cursor.execute("SELECT asset_symbol, transaction_type, amount FROM transactions WHERE id = ?",
+                           (transaction_id,))
+            row = cursor.fetchone()
+            if row is None:
+                conn.close()
+                return self._fail(f"Transaction {transaction_id} not found")
+
+            symbol, tx_type, amount = row
+            if tx_type == 'buy':
+                remaining = self._get_current_holdings(cursor, symbol) - amount
+                if remaining < -HOLDINGS_EPSILON:
+                    conn.close()
+                    return self._fail(f"Cannot delete this buy: later sells of {symbol} would exceed "
+                                      f"holdings by {-remaining:g}. Delete those sells first.")
+
             cursor.execute("DELETE FROM transactions WHERE id = ?", (transaction_id,))
             conn.commit()
             conn.close()
             return True
         except Exception as e:
-            safe_print(f"Error deleting transaction {transaction_id}: {e}")
-            return False
+            return self._fail(f"Could not delete transaction {transaction_id}: {e}")
 
     # ============== Price Updates ==============
 
@@ -500,9 +561,11 @@ class InvestmentTracker:
             if price is not None and price > 0:
                 self._save_price(symbol, price)
                 return True
+            self.last_error = f"No price found for {symbol}"
 
         except Exception as e:
-            safe_print(f"Error updating price for {symbol}: {e}")
+            self.last_error = f"Price update for {symbol} failed: {e}"
+            safe_print(self.last_error)
 
         return False
 
@@ -539,7 +602,7 @@ class InvestmentTracker:
             if not hist.empty:
                 price_original = hist['Close'].iloc[-1]
                 if price_original is not None and price_original > 0:
-                    return self._convert_to_eur(price_original, currency)
+                    return self._convert_to_eur(float(price_original), currency)
 
             # Fallback to ticker info
             info = ticker.info
@@ -588,32 +651,32 @@ class InvestmentTracker:
 
     def update_asset_values_manually(self, symbol: str, price: float) -> bool:
         """Manually update the value of an asset."""
+        self.last_error = None
         try:
             symbol = self._validate_symbol(symbol)
         except ValueError as e:
-            safe_print(f"Validation error: {e}")
-            return False
+            return self._fail(str(e))
 
-        if not isinstance(price, (int, float)) or price <= 0:
-            safe_print(f"Error: Price must be positive, got {price}")
-            return False
+        if isinstance(price, bool) or not isinstance(price, (int, float)) or price <= 0:
+            return self._fail(f"Price must be positive, got {price}")
+
+        if self.get_asset(symbol) is None:
+            return self._fail(f"Asset {symbol} not found")
 
         try:
-            self._save_price(symbol, price)
+            self._save_price(symbol, float(price))
             return True
         except Exception as e:
-            safe_print(f"Error manually updating price for {symbol}: {e}")
-            return False
+            return self._fail(f"Could not update price for {symbol}: {e}")
 
     # ============== Crypto Symbols ==============
 
     def get_available_crypto_symbols(self) -> Dict[str, str]:
         """Fetch available cryptocurrency symbols and their CoinGecko IDs from API."""
         # Return cache if still valid
-        if (self._crypto_symbols_cache is not None
-                and self._cache_timestamp is not None
-                and (datetime.datetime.now() - self._cache_timestamp).total_seconds() < CRYPTO_CACHE_TTL_SECONDS):
-            return self._crypto_symbols_cache
+        cached, ts = _crypto_cache['map'], _crypto_cache['timestamp']
+        if cached is not None and ts is not None and time.time() - ts < CRYPTO_CACHE_TTL_SECONDS:
+            return cached
 
         try:
             safe_print("Fetching available cryptocurrency symbols from CoinGecko API...")
@@ -631,8 +694,8 @@ class InvestmentTracker:
                     if (len(sym) <= 10 and sym.isalnum() and sym not in crypto_map):
                         crypto_map[sym] = coin['id']
 
-                self._crypto_symbols_cache = crypto_map
-                self._cache_timestamp = datetime.datetime.now()
+                _crypto_cache['map'] = crypto_map
+                _crypto_cache['timestamp'] = time.time()
                 safe_print(f"Successfully fetched {len(crypto_map)} cryptocurrency symbols")
                 return crypto_map
         except Exception as e:
@@ -645,38 +708,49 @@ class InvestmentTracker:
     # ============== Portfolio ==============
 
     def get_portfolio_summary(self) -> List[Dict]:
-        """Get a summary of the current portfolio with P&L calculations."""
+        """Get a summary of currently held positions with P&L.
+
+        total_invested  = buys (incl. fees) - sell proceeds (after fees)
+        dividends       = dividend income (after fees)
+        other_fees      = standalone fee transactions (incl. their fees)
+        profit_loss     = current_value + dividends - other_fees - total_invested
+        """
         conn = self._get_connection()
 
         query = '''
             SELECT
-                a.symbol, a.name, a.asset_type, a.platform, a.current_price,
+                a.symbol, a.name, a.asset_type, a.platform, a.current_price, a.last_updated,
                 COALESCE(SUM(CASE WHEN t.transaction_type = 'buy' THEN t.amount
                                  WHEN t.transaction_type = 'sell' THEN -t.amount
                                  ELSE 0 END), 0) as total_amount,
                 COALESCE(SUM(CASE WHEN t.transaction_type = 'buy' THEN t.total_value + t.fees
                                  WHEN t.transaction_type = 'sell' THEN -(t.total_value - t.fees)
-                                 ELSE 0 END), 0) as total_invested
+                                 ELSE 0 END), 0) as total_invested,
+                COALESCE(SUM(CASE WHEN t.transaction_type = 'dividend' THEN t.total_value - t.fees
+                                 ELSE 0 END), 0) as dividends,
+                COALESCE(SUM(CASE WHEN t.transaction_type = 'fee' THEN t.total_value + t.fees
+                                 ELSE 0 END), 0) as other_fees
             FROM assets a
             LEFT JOIN transactions t ON a.symbol = t.asset_symbol
-            GROUP BY a.symbol, a.name, a.asset_type, a.platform, a.current_price
-            HAVING total_amount > 0
+            GROUP BY a.symbol, a.name, a.asset_type, a.platform, a.current_price, a.last_updated
+            HAVING total_amount > ?
         '''
 
-        df = pd.read_sql_query(query, conn)
-
-        if not df.empty:
-            df['current_value'] = df['total_amount'] * df['current_price']
-            df['profit_loss'] = df['current_value'] - df['total_invested']
-            # Guard against division by zero
-            df['profit_loss_percent'] = df.apply(
-                lambda row: round((row['profit_loss'] / row['total_invested']) * 100, 2)
-                if row['total_invested'] != 0 else 0.0,
-                axis=1
-            )
-
+        df = pd.read_sql_query(query, conn, params=(HOLDINGS_EPSILON,))
         conn.close()
-        return df.to_dict('records') if not df.empty else []
+
+        if df.empty:
+            return []
+
+        df['current_value'] = df['total_amount'] * df['current_price']
+        df['has_price'] = df['current_price'] > 0
+        df['profit_loss'] = df['current_value'] + df['dividends'] - df['other_fees'] - df['total_invested']
+        df['profit_loss_percent'] = df.apply(
+            lambda row: round((row['profit_loss'] / row['total_invested']) * 100, 2)
+            if row['total_invested'] > 0 else 0.0,
+            axis=1
+        )
+        return df.to_dict('records')
 
     # ============== Price History ==============
 
@@ -711,12 +785,12 @@ class InvestmentTracker:
 
     def add_to_watchlist(self, symbol: str, notes: str = None) -> bool:
         """Add an asset to the watchlist."""
+        self.last_error = None
         try:
             symbol = self._validate_symbol(symbol)
             notes = self._validate_notes(notes)
         except ValueError as e:
-            safe_print(f"Validation error: {e}")
-            return False
+            return self._fail(str(e))
 
         try:
             conn = self._get_connection()
@@ -724,29 +798,27 @@ class InvestmentTracker:
 
             cursor.execute("SELECT symbol FROM assets WHERE symbol = ?", (symbol,))
             if not cursor.fetchone():
-                safe_print(f"Asset {symbol} does not exist. Please add the asset first.")
                 conn.close()
-                return False
+                return self._fail(f"Asset {symbol} does not exist. Please add the asset first.")
 
             cursor.execute('''
-                INSERT OR REPLACE INTO watchlist (asset_symbol, notes)
-                VALUES (?, ?)
+                INSERT INTO watchlist (asset_symbol, notes) VALUES (?, ?)
+                ON CONFLICT(asset_symbol) DO UPDATE SET notes = COALESCE(excluded.notes, watchlist.notes)
             ''', (symbol, notes))
 
             conn.commit()
             conn.close()
             return True
         except Exception as e:
-            safe_print(f"Error adding {symbol} to watchlist: {e}")
-            return False
+            return self._fail(f"Could not add {symbol} to watchlist: {e}")
 
     def remove_from_watchlist(self, symbol: str) -> bool:
         """Remove an asset from the watchlist."""
+        self.last_error = None
         try:
             symbol = self._validate_symbol(symbol)
         except ValueError as e:
-            safe_print(f"Validation error: {e}")
-            return False
+            return self._fail(str(e))
 
         try:
             conn = self._get_connection()
@@ -756,8 +828,7 @@ class InvestmentTracker:
             conn.close()
             return True
         except Exception as e:
-            safe_print(f"Error removing {symbol} from watchlist: {e}")
-            return False
+            return self._fail(f"Could not remove {symbol} from watchlist: {e}")
 
     def get_watchlist(self) -> List[Dict]:
         """Get all assets in the watchlist with current prices."""
@@ -810,22 +881,41 @@ class InvestmentTracker:
                         'source': 'coingecko'
                     })
 
-        # For stocks/ETFs, try yfinance
-        if asset_type is None or asset_type in ('stock', 'etf'):
+        # Exact symbol matches first, then shorter symbols, so "BTC" ranks above "BTCST"
+        results.sort(key=lambda r: (r['symbol'] != query_upper, len(r['symbol'])))
+        results = results[:25]
+
+        # Stocks, ETFs, bonds, commodities via Yahoo Finance search (by name or ticker)
+        if asset_type is None or asset_type in ('stock', 'etf', 'bond', 'commodity'):
+            quote_types = {'EQUITY': 'stock', 'ETF': 'etf', 'MUTUALFUND': 'etf', 'FUTURE': 'commodity'}
             try:
-                ticker = yf.Ticker(query_upper)
-                info = ticker.info
-                if info and 'shortName' in info:
-                    type_guess = 'etf' if 'ETF' in info.get('shortName', '').upper() else 'stock'
-                    results.append({
-                        'symbol': query_upper,
-                        'name': info.get('shortName', query_upper),
-                        'asset_type': type_guess,
+                quotes = yf.Search(query, max_results=15, news_count=0).quotes
+                yahoo_results = []
+                for q in quotes:
+                    q_type = quote_types.get(q.get('quoteType'))
+                    sym = q.get('symbol')
+                    if not q_type or not sym or not SYMBOL_PATTERN.match(sym):
+                        continue
+                    if asset_type and q_type != asset_type:
+                        continue
+                    name = q.get('longname') or q.get('shortname') or sym
+                    exchange = q.get('exchDisp') or q.get('exchange')
+                    yahoo_results.append({
+                        'symbol': sym.upper(),
+                        'name': name[:MAX_NAME_LENGTH],
+                        'asset_type': q_type,
+                        'exchange': exchange,
                         'source': 'yfinance'
                     })
-            except Exception:
-                pass
+                results = yahoo_results + results
+            except Exception as e:
+                safe_print(f"Yahoo Finance search failed for '{query}': {e}")
 
+        # Exact symbol matches on top (stable sort) – but only for Yahoo tickers and
+        # well-known coins, so an obscure token named "APPLE" doesn't beat Apple Inc.
+        def exact(r):
+            return r['symbol'] == query_upper and (r['source'] == 'yfinance' or r['symbol'] in PRIORITY_CRYPTO_MAPPING)
+        results.sort(key=lambda r: not exact(r))
         return results[:50]
 
     def get_popular_assets(self) -> List[Dict]:

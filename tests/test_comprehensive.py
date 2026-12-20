@@ -236,13 +236,6 @@ class TestSearchEndpoints(FlaskTestBase):
         data = resp.get_json()
         self.assertTrue(data['success'])
 
-    @patch.object(InvestmentTracker, 'get_available_crypto_symbols',
-                  return_value={'BTC': 'bitcoin'})
-    def test_crypto_symbols(self, mock_crypto):
-        resp = self.client.get('/api/crypto-symbols')
-        data = resp.get_json()
-        self.assertTrue(data['success'])
-
 
 class TestPriceHistoryEndpoint(FlaskTestBase):
     def test_price_history_empty(self):
@@ -258,11 +251,6 @@ class TestDatabaseEndpoints(FlaskTestBase):
         data = resp.get_json()
         self.assertTrue(data['success'])
         self.assertIsInstance(data['data'], list)
-
-    def test_get_current_database(self):
-        resp = self.client.get('/api/databases/current')
-        data = resp.get_json()
-        self.assertTrue(data['success'])
 
     def test_create_database(self):
         resp = self.client.post('/api/databases/create', json={'name': 'test_new'})
@@ -281,6 +269,36 @@ class TestDatabaseEndpoints(FlaskTestBase):
         resp = self.client.post('/api/databases/load', json={'database': 'nonexistent.db'})
         data = resp.get_json()
         self.assertFalse(data['success'])
+
+
+class TestErrorPropagation(FlaskTestBase):
+    """The UI must receive the backend's reason for a failure, not just success=False."""
+
+    @patch.object(InvestmentTracker, 'update_single_asset_price', return_value=True)
+    def test_oversell_returns_reason(self, mock_price):
+        self._add_asset()
+        resp = self._add_transaction(tx_type='sell', amount=5)
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn('only 0 held', resp.get_json()['error'])
+
+    def test_delete_missing_asset_is_404(self):
+        resp = self.client.delete('/api/assets/NOPE')
+        self.assertEqual(resp.status_code, 404)
+        self.assertFalse(resp.get_json()['success'])
+
+    def test_delete_missing_transaction_is_404(self):
+        resp = self.client.delete('/api/transactions/9999')
+        self.assertEqual(resp.status_code, 404)
+
+    @patch.object(InvestmentTracker, 'update_single_asset_price', return_value=False)
+    def test_add_asset_reports_missing_price(self, mock_price):
+        data = self._add_asset().get_json()
+        self.assertTrue(data['success'])
+        self.assertFalse(data['price_updated'])
+
+    def test_no_cors_headers(self):
+        resp = self.client.get('/api/portfolio', headers={'Origin': 'https://evil.example'})
+        self.assertNotIn('Access-Control-Allow-Origin', resp.headers)
 
 
 class TestDbNameValidation(unittest.TestCase):
