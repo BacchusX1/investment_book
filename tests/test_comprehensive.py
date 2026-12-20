@@ -43,8 +43,12 @@ class FlaskTestBase(unittest.TestCase):
         self._orig_root = web_frontend.PROJECT_ROOT
         web_frontend.PROJECT_ROOT = os.path.dirname(self.db_path)
         _set_current_db_name(self.db_name)
+        # Never fetch dividends from Yahoo in API tests
+        self._div_patch = patch.object(InvestmentTracker, 'sync_dividends', return_value=True)
+        self.mock_sync_dividends = self._div_patch.start()
 
     def tearDown(self):
+        self._div_patch.stop()
         web_frontend.PROJECT_ROOT = self._orig_root
         try:
             os.unlink(self.db_path)
@@ -299,6 +303,56 @@ class TestErrorPropagation(FlaskTestBase):
     def test_no_cors_headers(self):
         resp = self.client.get('/api/portfolio', headers={'Origin': 'https://evil.example'})
         self.assertNotIn('Access-Control-Allow-Origin', resp.headers)
+
+
+class TestHistoryEndpoint(FlaskTestBase):
+    @patch.object(InvestmentTracker, 'update_single_asset_price', return_value=True)
+    @patch.object(InvestmentTracker, 'get_market_history',
+                  return_value={'symbol': 'AAPL', 'range': '1w', 'source': 'yahoo', 'points': [[1, 2.0]]})
+    def test_history_ok(self, mock_hist, mock_price):
+        self._add_asset()
+        data = self.client.get('/api/assets/AAPL/history?range=1w').get_json()
+        self.assertTrue(data['success'])
+        self.assertEqual(data['data']['source'], 'yahoo')
+        mock_hist.assert_called_with('AAPL', '1w')
+
+    def test_history_unknown_asset_404(self):
+        resp = self.client.get('/api/assets/NOPE/history')
+        self.assertEqual(resp.status_code, 404)
+
+    @patch.object(InvestmentTracker, 'update_single_asset_price', return_value=True)
+    def test_history_bad_range_400(self, mock_price):
+        self._add_asset()
+        resp = self.client.get('/api/assets/AAPL/history?range=10y')
+        self.assertEqual(resp.status_code, 400)
+
+
+class TestDividendsAndSettingsEndpoints(FlaskTestBase):
+    @patch.object(InvestmentTracker, 'update_single_asset_price', return_value=True)
+    def test_add_asset_syncs_dividends(self, mock_price):
+        self._add_asset()
+        self.mock_sync_dividends.assert_called_with('AAPL')
+
+    def test_dividends_endpoint(self):
+        data = self.client.get('/api/dividends').get_json()
+        self.assertTrue(data['success'])
+        self.assertEqual(data['data']['payouts'], [])
+        self.assertEqual(data['data']['summary']['tax_rate'], 27.5)
+
+    def test_settings_roundtrip_and_validation(self):
+        self.assertEqual(self.client.get('/api/settings').get_json()['data']['dividend_tax_rate'], 27.5)
+        resp = self.client.put('/api/settings', json={'dividend_tax_rate': 25})
+        self.assertEqual(resp.get_json()['data']['dividend_tax_rate'], 25.0)
+        resp = self.client.put('/api/settings', json={'dividend_tax_rate': -1})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn('between 0 and 100', resp.get_json()['error'])
+
+    @patch.object(InvestmentTracker, 'update_single_asset_price', return_value=True)
+    def test_manual_dividend_rejected(self, mock_price):
+        self._add_asset()
+        resp = self.client.post('/api/transactions', json={
+            'asset_symbol': 'AAPL', 'transaction_type': 'dividend', 'amount': 1, 'price_per_unit': 1})
+        self.assertEqual(resp.status_code, 400)
 
 
 class TestDbNameValidation(unittest.TestCase):

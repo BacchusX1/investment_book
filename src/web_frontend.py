@@ -214,6 +214,7 @@ def add_asset():
             return _result(tracker, False)
         symbol = symbol.strip().upper()
         price_updated = tracker.update_single_asset_price(symbol, asset_type)
+        _sync_dividends_quietly(tracker, symbol)
         return jsonify({'success': True, 'symbol': symbol, 'price_updated': price_updated})
     except Exception as e:
         return jsonify({'success': False, 'error': _safe_error(e)}), 500
@@ -291,6 +292,10 @@ def add_transaction():
             asset_symbol, transaction_type, amount, price_per_unit,
             fees, platform, transaction_date, notes
         )
+        if success:
+            asset = tracker.get_asset(asset_symbol)
+            if asset and not asset.get('dividends_synced_at'):
+                _sync_dividends_quietly(tracker, asset['symbol'])   # first trade of an older asset
         return _result(tracker, success)
     except Exception as e:
         return jsonify({'success': False, 'error': _safe_error(e)}), 500
@@ -336,6 +341,62 @@ def refresh_single_price(symbol):
             return jsonify({'success': True, 'price': tracker.get_asset(asset['symbol'])['current_price']})
         return jsonify({'success': False,
                         'error': _safe_error(Exception(tracker.last_error or 'Price update failed'))}), 502
+    except Exception as e:
+        return jsonify({'success': False, 'error': _safe_error(e)}), 500
+
+
+def _sync_dividends_quietly(tracker: InvestmentTracker, symbol: str):
+    """Fetch dividend history; a failure must not fail the request (retried on next refresh)."""
+    try:
+        tracker.sync_dividends(symbol)
+    except Exception as e:
+        logger.warning("Dividend sync failed for %s: %s", symbol, e)
+    tracker.last_error = None
+
+
+@app.route('/api/dividends', methods=['GET'])
+def get_dividends():
+    """Calculated dividend payouts (?symbol= optional) plus income totals"""
+    try:
+        tracker = get_tracker()
+        symbol = request.args.get('symbol')
+        return jsonify({'success': True, 'data': {
+            'payouts': tracker.get_dividend_payouts(symbol),
+            'summary': tracker.get_income_summary(),
+        }})
+    except Exception as e:
+        return jsonify({'success': False, 'error': _safe_error(e)}), 500
+
+
+@app.route('/api/settings', methods=['GET'])
+def get_settings():
+    try:
+        return jsonify({'success': True, 'data': get_tracker().get_settings()})
+    except Exception as e:
+        return jsonify({'success': False, 'error': _safe_error(e)}), 500
+
+
+@app.route('/api/settings', methods=['PUT'])
+def update_settings():
+    try:
+        data = request.get_json(silent=True)
+        tracker = get_tracker()
+        if not tracker.update_settings(data):
+            return _result(tracker, False)
+        return jsonify({'success': True, 'data': tracker.get_settings()})
+    except Exception as e:
+        return jsonify({'success': False, 'error': _safe_error(e)}), 500
+
+
+@app.route('/api/assets/<symbol>/history', methods=['GET'])
+def get_asset_history(symbol):
+    """Market price history for charts: ?range=1d|1w|1m|1y (default 1y)"""
+    try:
+        tracker = get_tracker()
+        history = tracker.get_market_history(symbol, request.args.get('range', '1y'))
+        if history is None:
+            return _result(tracker, False)
+        return jsonify({'success': True, 'data': history})
     except Exception as e:
         return jsonify({'success': False, 'error': _safe_error(e)}), 500
 

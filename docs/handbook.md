@@ -44,11 +44,11 @@ and bookmarks work. The theme follows your system setting until you switch it; t
 
 - **Portfolio value** – current value of everything you hold
 - **Invested** – what you put in: buys incl. fees minus sale proceeds
-- **Total return** – value + dividends − standalone fees − invested, in € and %
-- **Income** – dividends minus standalone fees
+- **Total return** – value + dividends (after tax) − standalone fees − invested, in € and %
+- **Income** – all dividends after tax minus standalone fees, including positions you have sold
 - **Allocation** – value by asset type, with amounts and percentages
 - **Return by position** – return in % for your largest positions (hover for the € amount)
-- **Holdings** – all current positions; sortable by any column
+- **Holdings** – all current positions with a 1-year trend line; sortable by any column
 
 If a position has no price, a yellow notice lists it: its value and return show *n/a* until
 you refresh prices or set the price manually.
@@ -87,8 +87,19 @@ transactions are kept.
 - **One asset**: open its details → **Refresh**
 - **Manually**: open its details → **Set price** (useful for unlisted assets). Kept until the next successful refresh.
 
-Every refresh is recorded, so the **Price history** chart in the details panel grows over time
-(kept for 365 days).
+### Price charts
+
+The details panel shows a price chart with **1D**, **1W**, **1M** and **1Y** tabs (1Y by default),
+loaded from Yahoo Finance (stocks, ETFs, major coins) or CoinGecko (other coins) and converted to
+EUR at today's exchange rate. Hover the chart to read the price at any point.
+1D is the last trading day for stocks and the last 24 hours for crypto.
+
+The 1-year history of every position you hold is loaded in the background when the app opens
+and shown as a small trend line in the **1Y** column of the Holdings table (wide screens).
+Charts are cached for a while (5 minutes for 1D up to 6 hours for 1Y); **Refresh prices** reloads them.
+
+Assets without market data (e.g. manually priced ones) chart the prices recorded by refreshes
+and manual updates instead (kept for 365 days).
 
 ### Deleting an asset
 
@@ -102,7 +113,7 @@ Open its details → trash icon → confirm. This also deletes its transactions 
 
 Click **+ Transaction** (or **+** on an asset row, or **Transaction** in the asset details), then:
 
-1. Pick the type: **Buy**, **Sell**, **Dividend** or **Fee**
+1. Pick the type: **Buy**, **Sell** or **Fee** (dividends are added automatically, see below)
 2. Choose the asset and the date (today by default, no future dates)
 3. Enter quantity and price per unit in EUR. The current price is filled in for buys and sells.
 4. Optionally add fees, platform and notes
@@ -112,19 +123,37 @@ Click **+ Transaction** (or **+** on an asset row, or **Transaction** in the ass
 |------|------------------------|--------|
 | **Buy** | units bought × price | increases quantity |
 | **Sell** | units sold × price | decreases quantity – you can't sell more than you hold |
-| **Dividend** | shares held × dividend per share (for a lump sum enter 1 × total) | no quantity change; adds to return |
 | **Fee** | e.g. 1 × custody fee | no quantity change; reduces return |
 
 **How return is calculated** (per asset):
 
 ```
 Invested = buys (incl. fees) − sell proceeds (after fees)
-Return   = current value + dividends (after fees) − standalone fees − invested
+Return   = current value + dividends (after tax) − standalone fees − invested
 ```
+
+### Dividends (automatic)
+
+You don't enter dividends. The app loads every payout per share from Yahoo Finance and calculates
+what you received: **shares held before the ex-dividend date × payout per share**, converted to EUR
+at the exchange rate of the ex-date (London prices in pence are handled).
+
+- Dividends count **after tax**. The rate is set per database under **Settings** (sidebar) and
+  defaults to **27.5 %** – the Austrian KESt. Foreign withholding tax (e.g. 15 % US with W-8BEN)
+  is credited up to 15 %, so the total stays 27.5 %. If a country withholds more (e.g. 35 %
+  Switzerland) and you don't reclaim the excess there, set a higher effective rate.
+- They appear in **Transactions** marked *auto* (Tax column = tax withheld, Total = net) and in
+  each asset's details panel with gross, tax and net. They can't be deleted – change the buys and
+  sells instead; payouts are recalculated immediately, also for backdated trades.
+- New payouts are picked up with **Refresh prices** (at most once a day per asset) and when you add an asset.
+- Crypto and **accumulating funds** (e.g. VWCE.DE) pay nothing. The yearly *ausschüttungsgleiche
+  Erträge* of accumulating funds, which are taxed in Austria via OeKB data, are not covered.
+- Dividend transactions entered by hand in older versions are removed when a database is first
+  opened, so nothing is counted twice.
 
 ### History
 
-The **Transactions** page lists everything, newest first, 25 per page. Filter by asset and
+The **Transactions** page lists everything, including automatic dividends, newest first, 25 per page. Filter by asset and
 type; hover the note icon to read a note. The **Total** column shows the cash effect
 (money out is negative, money in positive). Each asset's details panel also lists its transactions.
 

@@ -29,9 +29,7 @@ DEMO_ASSETS = [
 DEMO_TRANSACTIONS = [
     ('VWCE.DE', 'buy', 20, 105.40, 1.0, '2024-01-15', 'Monthly savings plan'),
     ('VWCE.DE', 'buy', 15, 112.80, 1.0, '2024-06-14', 'Monthly savings plan'),
-    ('VWCE.DE', 'dividend', 35, 0.45, 0.0, '2024-09-25', 'Quarterly distribution'),
     ('AAPL', 'buy', 10, 170.00, 4.90, '2024-02-01', None),
-    ('AAPL', 'dividend', 10, 0.23, 0.05, '2024-05-16', None),
     ('MSFT', 'buy', 5, 380.00, 4.90, '2024-03-10', None),
     ('MSFT', 'sell', 2, 410.00, 4.90, '2024-11-20', 'Took some profit'),
     ('BTC', 'buy', 0.05, 42000.00, 5.00, '2024-01-20', None),
@@ -197,6 +195,13 @@ def create_demo_portfolio():
             return False
 
     tracker.add_to_watchlist('MSFT', 'Watching after partial sell')
+
+    # Dividends are calculated automatically from Yahoo payouts (AAPL, MSFT pay; VWCE.DE accumulates)
+    synced = tracker.sync_all_dividends(force=True)
+    if all(synced.values()):
+        print(f"   + dividends: {len(tracker.get_dividend_payouts())} payouts calculated")
+    else:
+        print("   - dividends: offline, they are fetched on the next price refresh")
     print(f"Demo portfolio created: {len(DEMO_ASSETS)} assets, {len(DEMO_TRANSACTIONS)} transactions.")
     print(f"Launch the web interface and pick '{os.path.basename(DEMO_DB)}' in the database dropdown.")
     return True

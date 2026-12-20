@@ -11,6 +11,9 @@ let portfolioData = [];
 let assetsData = [];
 let watchlistData = [];
 let transactionsData = [];
+let dividendsData = [];          // calculated payouts (auto), from /api/dividends
+let incomeSummary = null;
+let settingsData = { dividend_tax_rate: 27.5 };
 let popularAssets = [];
 let dataLoaded = false;
 
@@ -20,10 +23,15 @@ let txCurrentPage = 1;
 let txTypeFilter = '';
 let assetTypeFilter = '';
 let drawerSymbol = null;
+let drawerRange = '1y';
+
+const RANGES = [['1d', '1D'], ['1w', '1W'], ['1m', '1M'], ['1y', '1Y']];
+const RANGE_TEXT = { '1d': 'last trading day', '1w': 'past week', '1m': 'past month', '1y': 'past year' };
+const SOURCE_TEXT = { yahoo: 'Yahoo Finance', coingecko: 'CoinGecko', local: 'Recorded prices' };
 
 const TYPE_ORDER = ['stock', 'crypto', 'etf', 'bond', 'commodity'];   // = categorical slot order
 const TYPE_LABEL = { stock: 'Stock', etf: 'ETF', crypto: 'Crypto', bond: 'Bond', commodity: 'Commodity' };
-const TX_TYPES = ['buy', 'sell', 'dividend', 'fee'];
+const TX_TYPES = ['buy', 'sell', 'dividend', 'fee'];   // dividend rows are automatic, see dividendRows()
 
 const PAGES = {
     overview: 'Overview',
@@ -106,7 +114,7 @@ function todayIso() {
 function initials(symbol) {
     return String(symbol || '').replace(/[^A-Za-z0-9]/g, '').slice(0, 3).toUpperCase() || '?';
 }
-function plural(n, word) { return n + ' ' + word + (n === 1 ? '' : 's'); }
+function plural(n, word, many) { return n + ' ' + (n === 1 ? word : (many || word + 's')); }
 
 // ============== API ==============
 // Every call goes through here so network / HTTP errors surface as a readable message.
@@ -157,7 +165,7 @@ function updatePageSub() {
         const latest = assetsData.map(a => a.last_updated).filter(Boolean).sort().pop();
         text = plural(portfolioData.length, 'position') + (latest ? ' · prices updated ' + relativeTime(latest) : '');
     } else if (page === 'assets') text = plural(assetsData.length, 'asset');
-    else if (page === 'transactions') text = plural(transactionsData.length, 'transaction');
+    else if (page === 'transactions') text = plural(transactionsData.length, 'transaction') + (dividendsData.length ? ' · ' + plural(dividendsData.length, 'dividend') : '');
     else if (page === 'watchlist') text = plural(watchlistData.length, 'watched asset');
     $('#page-sub').textContent = text;
 }
@@ -279,9 +287,72 @@ function showToast(message, type) {
 
 // ============== Data loading ==============
 async function loadAllData() {
-    await Promise.all([loadPortfolio(), loadAssets(), loadWatchlist(), loadTransactions(), loadPopularAssets()]);
+    await Promise.all([loadPortfolio(), loadAssets(), loadWatchlist(), loadTransactions(), loadDividends(), loadSettings(), loadPopularAssets()]);
     dataLoaded = true;
     renderAll();
+    preloadHistories();
+}
+
+// ============== Price history (market data) ==============
+// Client cache in front of /api/assets/<symbol>/history; the server caches too.
+const historyCache = new Map();          // 'SYM|range' -> { at, data } or { promise }
+const HISTORY_CLIENT_TTL = 10 * 60 * 1000;
+
+function loadHistory(symbol, range) {
+    const key = symbol + '|' + range;
+    const hit = historyCache.get(key);
+    if (hit && hit.data && Date.now() - hit.at < HISTORY_CLIENT_TTL) return Promise.resolve(hit.data);
+    if (hit && hit.promise) return hit.promise;
+    const promise = api('/api/assets/' + enc(symbol) + '/history?range=' + range).then(res => {
+        if (res.success) historyCache.set(key, { at: Date.now(), data: res.data });
+        else historyCache.delete(key);
+        return res.success ? res.data : null;
+    });
+    historyCache.set(key, { promise });
+    return promise;
+}
+function cachedHistory(symbol, range) {
+    const hit = historyCache.get(symbol + '|' + range);
+    return hit && hit.data ? hit.data : null;
+}
+
+// Load the 1-year history of every held position in the background (3 at a time)
+let preloadRun = 0;
+async function preloadHistories() {
+    const run = ++preloadRun;
+    const queue = portfolioData.map(p => p.symbol).filter(sym => !cachedHistory(sym, '1y'));
+    const worker = async () => {
+        while (queue.length && run === preloadRun) {
+            const sym = queue.shift();
+            await loadHistory(sym, '1y');
+            if (run === preloadRun) renderSparkCell(sym);
+        }
+    };
+    await Promise.all([worker(), worker(), worker()]);
+}
+
+function periodChange(points) {
+    if (!points || points.length < 2 || !points[0][1]) return null;
+    return (points[points.length - 1][1] - points[0][1]) / points[0][1] * 100;
+}
+
+function sparklineHtml(symbol) {
+    const hist = cachedHistory(symbol, '1y');
+    if (!hist) return '<span class="spark"><span class="skeleton"></span></span>';
+    const pts = hist.points;
+    const change = periodChange(pts);
+    if (change === null) return '<span class="muted">–</span>';
+    const W = 96, H = 28, vs = pts.map(p => p[1]);
+    const min = Math.min(...vs), max = Math.max(...vs), t0 = pts[0][0], t1 = pts[pts.length - 1][0];
+    const d = pts.map((p, i) => (i ? 'L' : 'M') + ((p[0] - t0) / (t1 - t0 || 1) * W).toFixed(1) + ' ' +
+        (max === min ? H / 2 : 2 + (1 - (p[1] - min) / (max - min)) * (H - 4)).toFixed(1)).join(' ');
+    const label = '1 year: ' + formatPct(change);
+    return '<span class="spark ' + (change >= 0 ? 'pos' : 'neg') + '" role="img" aria-label="' + esc(label) + '" title="' + esc(label) + '">' +
+           '<svg viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none"><path d="' + d + '"/></svg></span>';
+}
+
+function renderSparkCell(symbol) {
+    $$('#portfolio-table td[data-spark]').forEach(td => { if (td.dataset.spark === symbol) td.innerHTML = sparklineHtml(symbol); });
 }
 
 async function loadPortfolio() {
@@ -303,6 +374,31 @@ async function loadTransactions() {
     const data = await api('/api/transactions');
     if (data.success) transactionsData = data.data;
     else showToast('Could not load transactions: ' + (data.error || ''), 'error');
+}
+async function loadDividends() {
+    const data = await api('/api/dividends');
+    if (data.success) { dividendsData = data.data.payouts; incomeSummary = data.data.summary; }
+    else showToast('Could not load dividends: ' + (data.error || ''), 'error');
+}
+async function loadSettings() {
+    const data = await api('/api/settings');
+    if (data.success) settingsData = data.data;
+}
+
+// Dividend payouts shaped like transactions (read-only, marked auto) for lists and tables
+function dividendRows(symbol) {
+    return dividendsData.filter(d => !symbol || d.asset_symbol === symbol).map(d => ({
+        auto: true, id: 'div-' + d.asset_symbol + '-' + d.ex_date,
+        asset_symbol: d.asset_symbol, transaction_type: 'dividend', transaction_date: d.ex_date,
+        amount: d.shares, price_per_unit: d.shares ? d.gross_eur / d.shares : 0,
+        total_value: d.gross_eur, fees: d.tax_eur, net: d.net_eur,
+        amount_per_share: d.amount_per_share, currency: d.currency, platform: '', notes: ''
+    }));
+}
+function allTransactionRows() { return transactionsData.concat(dividendRows()); }
+function perShareText(row) {
+    // Payout in its own currency (pence shown as GBp), e.g. "0,27 USD"
+    return formatNumber(row.amount_per_share) + ' ' + (row.currency || 'EUR');
 }
 async function loadPopularAssets() {
     if (popularAssets.length) return;          // static list, load once
@@ -359,7 +455,6 @@ function renderKpis() {
         value += a.current_value || 0;
         invested += a.total_invested || 0;
         pnl += a.profit_loss || 0;
-        income += (a.dividends || 0) - (a.other_fees || 0);
     });
     const pct = invested > 0 ? pnl / invested * 100 : 0;
 
@@ -373,7 +468,11 @@ function renderKpis() {
     $('#kpi-return-icon').setAttribute('href', pnl < 0 ? '#i-trending-down' : '#i-trending-up');
     $('#kpi-return-sub').innerHTML = invested > 0 ? deltaHtml(pnl, pct, true) + ' on invested' : 'No investments yet';
 
+    if (incomeSummary) income = incomeSummary.dividends_net - incomeSummary.fees;   // incl. closed positions
     $('#kpi-income').textContent = formatSigned(income);
+    $('#kpi-income-sub').textContent = incomeSummary && (incomeSummary.dividends_gross || incomeSummary.fees)
+        ? 'Dividends after ' + formatNumber(incomeSummary.tax_rate) + ' % tax' + (incomeSummary.fees ? ', minus fees' : '')
+        : 'Automatic dividends after tax';
 }
 
 function renderMissingCallout() {
@@ -544,6 +643,7 @@ function renderPortfolioTable() {
             '<td class="col-opt">' + typeTag(a.asset_type) + '</td>' +
             '<td class="r num col-opt-sm">' + formatNumber(a.total_amount) + '</td>' +
             '<td class="r num col-opt">' + priceCell(a.current_price) + '</td>' +
+            '<td class="r col-opt" data-spark="' + esc(a.symbol) + '">' + sparklineHtml(a.symbol) + '</td>' +
             '<td class="r num"><strong>' + (a.has_price ? formatCurrency(a.current_value) : '<span class="muted">n/a</span>') + '</strong></td>' +
             '<td class="r num col-opt">' + formatCurrency(a.total_invested) + '</td>' +
             '<td class="r">' + ret + '</td>' +
@@ -604,12 +704,13 @@ function renderWatchlistTable() {
 
 function getFilteredTransactions() {
     const assetFilter = $('#tx-filter-asset').value;
-    return transactionsData.filter(tx =>
+    return allTransactionRows().filter(tx =>
         (!assetFilter || tx.asset_symbol === assetFilter) && (!txTypeFilter || tx.transaction_type === txTypeFilter));
 }
 
 function txTotal(tx) {
     // Cash effect: buys and fees cost money, sells and dividends bring it in
+    if (tx.auto) return tx.net;
     const out = tx.transaction_type === 'buy' || tx.transaction_type === 'fee';
     return out ? -(tx.total_value + (tx.fees || 0)) : tx.total_value - (tx.fees || 0);
 }
@@ -617,10 +718,11 @@ function txTotal(tx) {
 function renderTransactionsTable() {
     const tbody = $('#transactions-table tbody');
     const filtered = getFilteredTransactions();
-    const isFiltered = filtered.length !== transactionsData.length;
+    const allCount = transactionsData.length + dividendsData.length;
+    const isFiltered = filtered.length !== allCount;
     $('#tx-summary').textContent = isFiltered
-        ? filtered.length + ' of ' + plural(transactionsData.length, 'transaction')
-        : 'All buys, sells, dividends and fees';
+        ? filtered.length + ' of ' + plural(allCount, 'entry', 'entries')
+        : 'Buys, sells and fees · dividends are added automatically';
 
     if (!filtered.length) {
         tbody.innerHTML = emptyRow('transactions-table', isFiltered
@@ -641,14 +743,15 @@ function renderTransactionsTable() {
             '<td class="num">' + formatDate(tx.transaction_date) + '</td>' +
             '<td><span class="asset-sym" style="color:var(--text)">' + esc(tx.asset_symbol) + '</span>' +
                 (asset.name ? '<div class="muted" style="font-size:12px;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(asset.name) + '</div>' : '') + '</td>' +
-            '<td><span class="tx-tag ' + esc(tx.transaction_type) + '">' + esc(tx.transaction_type.charAt(0).toUpperCase() + tx.transaction_type.slice(1)) + '</span></td>' +
+            '<td><span class="tx-tag ' + esc(tx.transaction_type) + '">' + esc(tx.transaction_type.charAt(0).toUpperCase() + tx.transaction_type.slice(1)) + '</span>' +
+                (tx.auto ? ' <span class="tag-auto" title="Calculated from the payout per share and your holdings on the ex-date">auto</span>' : '') + '</td>' +
             '<td class="r num col-opt-sm">' + formatNumber(tx.amount) + '</td>' +
-            '<td class="r num col-opt">' + formatPrice(tx.price_per_unit) + '</td>' +
-            '<td class="r num col-opt">' + (tx.fees ? formatCurrency(tx.fees) : '<span class="muted">–</span>') + '</td>' +
+            '<td class="r num col-opt"' + (tx.auto ? ' title="' + esc(perShareText(tx)) + ' per share"' : '') + '>' + formatPrice(tx.price_per_unit) + '</td>' +
+            '<td class="r num col-opt"' + (tx.auto ? ' title="Tax"' : '') + '>' + (tx.fees ? formatCurrency(tx.fees) : '<span class="muted">–</span>') + '</td>' +
             '<td class="r num"><strong class="' + (total > 0 ? 'pos' : '') + '">' + formatSigned(total) + '</strong></td>' +
             '<td class="col-opt">' + (tx.platform ? esc(tx.platform) : '<span class="muted">–</span>') +
                 (tx.notes ? ' <span class="muted" title="' + esc(tx.notes) + '">' + icon('sticky-note', 'icon-sm') + '<span class="sr-only">Note: ' + esc(tx.notes) + '</span></span>' : '') + '</td>' +
-            '<td><div class="row-actions">' + actionBtn('delete-tx', 'trash-2', 'Delete transaction', { id: tx.id }, 'danger') + '</div></td></tr>';
+            '<td><div class="row-actions">' + (tx.auto ? '' : actionBtn('delete-tx', 'trash-2', 'Delete transaction', { id: tx.id }, 'danger')) + '</div></td></tr>';
     }).join('');
     renderPagination(totalPages, sorted.length, start);
 }
@@ -742,7 +845,31 @@ async function renderDrawer(symbol) {
                  stat('Return', pos.has_price
                     ? '<span class="' + (pos.profit_loss >= 0 ? 'pos' : 'neg') + '">' + formatSigned(pos.profit_loss) + '</span> <span style="font-size:12px">' + deltaHtml(pos.profit_loss, pos.profit_loss_percent) + '</span>'
                     : '<span class="muted">n/a</span>');
-        if (pos.dividends || pos.other_fees) stats += stat('Dividends', formatCurrency(pos.dividends)) + stat('Other fees', formatCurrency(pos.other_fees));
+        stats += stat('Dividends <span class="muted">(net)</span>', formatCurrency(pos.dividends)) + stat('Other fees', formatCurrency(pos.other_fees));
+    }
+
+    const divs = dividendRows(symbol);
+    let divSection;
+    if (divs.length) {
+        const sum = k => divs.reduce((acc, d) => acc + d[k], 0);
+        const item = d =>
+            '<li class="tx-item"><span class="tx-tag dividend">dividend</span>' +
+            '<div class="tx-item-main"><div class="num">' + formatNumber(d.amount) + ' × ' + esc(perShareText(d)) + '</div>' +
+            '<div class="tx-item-date num">Ex-date ' + formatDate(d.transaction_date) + ' · gross ' + formatCurrency(d.total_value) + ', tax ' + formatCurrency(d.fees) + '</div></div>' +
+            '<span class="tx-item-total num pos">' + formatSigned(d.net) + '</span></li>';
+        const SHOWN = 8;
+        divSection =
+            '<div class="stats stats-3">' +
+                stat('Gross', formatCurrency(sum('total_value'))) + stat('Tax', formatCurrency(sum('fees'))) +
+                stat('Net', '<span class="pos">' + formatCurrency(sum('net')) + '</span>') + '</div>' +
+            '<ul class="tx-list">' + divs.slice(0, SHOWN).map(item).join('') + '</ul>' +
+            (divs.length > SHOWN
+                ? '<details class="more"><summary>Show ' + (divs.length - SHOWN) + ' older</summary><ul class="tx-list">' + divs.slice(SHOWN).map(item).join('') + '</ul></details>'
+                : '');
+    } else {
+        divSection = '<div class="chart-empty">' + (asset.asset_type === 'crypto'
+            ? 'Crypto pays no dividends.'
+            : 'No dividends while you held ' + esc(symbol) + '. Accumulating funds reinvest them instead of paying out.') + '</div>';
     }
 
     const txList = txs.length
@@ -765,26 +892,47 @@ async function renderDrawer(symbol) {
             actionBtn('delete-asset', 'trash-2', 'Delete asset', attrs, 'icon-btn-bordered danger') +
         '</div>' +
         '<div class="stats">' + stats + '</div>' +
-        '<section><div class="section-title">Price history</div><div class="chart" id="drawer-chart"><div class="chart-empty"><span class="spinner"></span></div></div></section>' +
-        '<section><div class="section-title"><span>Transactions</span><span class="muted num" style="font-weight:400">' + txs.length + '</span></div>' + txList + '</section>';
+        '<section><div class="section-title"><span>Price</span>' +
+            '<div class="range-tabs" role="group" aria-label="Chart range">' +
+            RANGES.map(r => '<button type="button" class="range-tab" data-range="' + r[0] + '" aria-pressed="' + (r[0] === drawerRange) + '">' + r[1] + '</button>').join('') +
+            '</div></div><div class="chart" id="drawer-chart"></div></section>' +
+        '<section><div class="section-title"><span>Transactions</span><span class="muted num" style="font-weight:400">' + txs.length + '</span></div>' + txList + '</section>' +
+        '<section><div class="section-title"><span>Dividends</span><span class="muted" style="font-weight:400">automatic · ' + formatNumber(settingsData.dividend_tax_rate) + ' % tax</span></div>' + divSection + '</section>';
 
-    const token = ++drawerHistoryToken;
-    const hist = await api('/api/price-history?symbol=' + enc(symbol));
-    if (token !== drawerHistoryToken || drawerSymbol !== symbol) return;     // drawer moved on
+    renderDrawerChart();
+}
+
+async function renderDrawerChart() {
+    const symbol = drawerSymbol, range = drawerRange;
     const chart = $('#drawer-chart');
-    if (!hist.success) { chart.innerHTML = '<div class="chart-empty">Could not load price history.</div>'; return; }
-    renderLineChart(chart, hist.data.map(p => ({ t: parseDate(p.date), v: p.price })).filter(p => p.t));
+    if (!chart || !symbol) return;
+    $$('#drawer .range-tab').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.range === range)));
+    const token = ++drawerHistoryToken;
+    if (!cachedHistory(symbol, range)) chart.innerHTML = '<div class="chart-empty" style="height:184px;display:grid;place-items:center"><span class="spinner"></span></div>';
+    const hist = await loadHistory(symbol, range);
+    if (token !== drawerHistoryToken || drawerSymbol !== symbol) return;     // drawer moved on
+    if (!hist) { chart.innerHTML = '<div class="chart-empty">Could not load price history.</div>'; return; }
+    const asset = assetsData.find(a => a.symbol === symbol) || {};
+    renderLineChart(chart, hist.points.map(p => ({ t: new Date(p[0]), v: p[1] })), range, hist.source, asset.asset_type === 'crypto');
 }
 
 // ============== Line chart (SVG, crosshair + tooltip) ==============
-function renderLineChart(container, points) {
+function renderLineChart(container, points, range, source, isCrypto) {
+    range = range || '1y';
     if (points.length < 2) {
-        container.innerHTML = '<div class="chart-empty">History builds up each time prices are refreshed' +
-            (points.length ? ' (1 data point so far).' : '.') + '</div>';
+        container.innerHTML = '<div class="chart-empty">No market data for this asset' +
+            (source === 'local' ? ' – recorded prices will build up a chart each time you refresh.' : '.') + '</div>';
         return;
     }
+    const intraday = range === '1d' || range === '1w';
+    const axisFmt = t => range === '1d'
+        ? t.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' })
+        : t.toLocaleDateString('de-DE', range === '1y' ? { month: 'short', year: '2-digit' } : { day: '2-digit', month: '2-digit' });
+    const tipFmt = t => intraday
+        ? t.toLocaleString('de-DE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+        : t.toLocaleDateString('de-DE', { day: '2-digit', month: '2-digit', year: 'numeric' });
     const W = Math.max(container.clientWidth || 0, 280), H = 160;
-    const pad = { l: 4, r: 4, t: 10, b: 22 };
+    const pad = { l: 4, r: 76, t: 10, b: 22 };       // right margin holds the price labels
     const vs = points.map(p => p.v);
     let min = Math.min(...vs), max = Math.max(...vs);
     if (min === max) { min *= 0.98; max *= 1.02; }
@@ -795,8 +943,8 @@ function renderLineChart(container, points) {
     const line = xy.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' ');
     const area = line + ' L' + xy[xy.length - 1][0].toFixed(1) + ' ' + (H - pad.b) + ' L' + xy[0][0].toFixed(1) + ' ' + (H - pad.b) + ' Z';
     const grid = [max, (max + min) / 2, min].map(v =>
-        '<line class="grid-line" x1="0" x2="' + W + '" y1="' + y(v).toFixed(1) + '" y2="' + y(v).toFixed(1) + '"/>' +
-        '<text class="axis-label" x="' + W + '" y="' + (y(v) - 4).toFixed(1) + '" text-anchor="end">' + esc(formatPrice(v)) + '</text>').join('');
+        '<line class="grid-line" x1="0" x2="' + (W - pad.r + 6) + '" y1="' + y(v).toFixed(1) + '" y2="' + y(v).toFixed(1) + '"/>' +
+        '<text class="axis-label" x="' + W + '" y="' + (y(v) + 4).toFixed(1) + '" text-anchor="end">' + esc(formatPrice(v)) + '</text>').join('');
     const first = points[0], last = points[points.length - 1];
     const change = (last.v - first.v) / first.v * 100;
 
@@ -804,13 +952,15 @@ function renderLineChart(container, points) {
         '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Price from ' + esc(formatPrice(first.v)) + ' on ' + esc(formatDate(first.t.toISOString())) +
             ' to ' + esc(formatPrice(last.v)) + ' on ' + esc(formatDate(last.t.toISOString())) + '">' +
             grid + '<path class="area" d="' + area + '"/><path class="line" d="' + line + '"/>' +
-            '<text class="axis-label" x="0" y="' + (H - 4) + '">' + esc(formatDate(first.t.toISOString())) + '</text>' +
-            '<text class="axis-label" x="' + W + '" y="' + (H - 4) + '" text-anchor="end">' + esc(formatDate(last.t.toISOString())) + '</text>' +
+            '<text class="axis-label" x="0" y="' + (H - 4) + '">' + esc(axisFmt(first.t)) + '</text>' +
+            '<text class="axis-label" x="' + ((W - pad.r) / 2) + '" y="' + (H - 4) + '" text-anchor="middle">' + esc(axisFmt(points[Math.floor(points.length / 2)].t)) + '</text>' +
+            '<text class="axis-label" x="' + (W - pad.r) + '" y="' + (H - 4) + '" text-anchor="end">' + esc(axisFmt(last.t)) + '</text>' +
             '<line class="cursor-line" y1="' + pad.t + '" y2="' + (H - pad.b) + '" visibility="hidden"/>' +
             '<circle class="cursor-dot" r="4" visibility="hidden"/>' +
             '<rect x="0" y="0" width="' + W + '" height="' + H + '" fill="transparent"/>' +
         '</svg><div class="tooltip" hidden></div>' +
-        '<p class="hint" style="margin-top:6px">' + points.length + ' data points · ' + deltaHtml(change, change) + ' over the period</p>';
+        '<div class="chart-meta"><span>' + deltaHtml(change, change) + ' ' + (range === '1d' && isCrypto ? 'last 24 hours' : RANGE_TEXT[range]) + '</span>' +
+        '<span>' + esc(SOURCE_TEXT[source] || '') + (source && source !== 'local' ? ' · in EUR' : '') + '</span></div>';
 
     const svg = container.querySelector('svg'), tip = container.querySelector('.tooltip');
     const cl = svg.querySelector('.cursor-line'), dot = svg.querySelector('.cursor-dot');
@@ -822,7 +972,7 @@ function renderLineChart(container, points) {
         const [px, py] = xy[best];
         cl.setAttribute('x1', px); cl.setAttribute('x2', px); cl.setAttribute('visibility', 'visible');
         dot.setAttribute('cx', px); dot.setAttribute('cy', py); dot.setAttribute('visibility', 'visible');
-        tip.innerHTML = '<strong>' + esc(formatPrice(points[best].v)) + '</strong> · ' + esc(formatDateTime(points[best].t.toISOString()));
+        tip.innerHTML = '<strong>' + esc(formatPrice(points[best].v)) + '</strong> · ' + esc(tipFmt(points[best].t));
         tip.style.left = (px / W * box.width) + 'px';
         tip.style.top = (py / H * box.height) + 'px';
         tip.hidden = false;
@@ -927,7 +1077,6 @@ function selectAsset(symbol, name, type) {
 const TX_TYPE_INFO = {
     buy: { amount: 'Quantity', price: 'Price per unit (€)', total: 'You pay (incl. fees)', hint: '' },
     sell: { amount: 'Quantity', price: 'Price per unit (€)', total: 'You receive (after fees)', hint: 'You can only sell up to the quantity you hold.' },
-    dividend: { amount: 'Shares held', price: 'Dividend per share (€)', total: 'Dividend received (after fees/tax)', hint: 'Dividends don’t change your quantity; they add to your return. For a lump sum enter 1 × total.' },
     fee: { amount: 'Quantity', price: 'Fee per unit (€)', total: 'Total fee', hint: 'Standalone costs such as custody fees; they reduce your return. For a lump sum enter 1 × total.' }
 };
 
@@ -951,10 +1100,9 @@ function updateTransactionTypeLabels() {
     $('#transaction-total-label').textContent = info.total;
     let hint = info.hint;
     const sym = $('#transaction-asset').value;
-    if (sym && (type === 'sell' || type === 'dividend')) {
+    if (sym && type === 'sell') {
         const held = portfolioData.find(p => p.symbol === sym);
         hint += (hint ? ' ' : '') + 'Currently held: ' + formatNumber(held ? held.total_amount : 0) + ' ' + sym + '.';
-        if (type === 'dividend' && held && !$('#transaction-amount').value) $('#transaction-amount').value = held.total_amount;
     }
     $('#transaction-type-hint').textContent = hint;
     updateTransactionTotal();
@@ -977,7 +1125,7 @@ function setDefaultDate() {
 
 function fillCurrentPrice(symbol) {
     const asset = assetsData.find(a => a.symbol === symbol);
-    if (asset && asset.current_price > 0 && getTxType() !== 'dividend' && getTxType() !== 'fee') {
+    if (asset && asset.current_price > 0 && getTxType() !== 'fee') {
         $('#transaction-price').value = roundPrice(asset.current_price);
         updateTransactionTotal();
     }
@@ -1045,6 +1193,31 @@ function openUpdatePriceModal(symbol) {
     $('#update-price-value').value = asset.current_price > 0 ? roundPrice(asset.current_price) : '';
     clearAllErrors('update-price-form');
     openModal('update-price-modal');
+}
+
+function openSettingsModal() {
+    clearAllErrors('settings-form');
+    $('#settings-tax-rate').value = settingsData.dividend_tax_rate;
+    openModal('settings-modal');
+}
+
+async function submitSettings() {
+    clearAllErrors('settings-form');
+    const raw = $('#settings-tax-rate').value.trim();
+    const rate = parseFloat(raw.replace(',', '.'));
+    if (raw === '' || isNaN(rate) || rate < 0 || rate > 100) {
+        showFieldError('settings-tax-rate', 'Enter a rate between 0 and 100');
+        return;
+    }
+    await withBusy('settings-form', async () => {
+        const data = await api('/api/settings', { method: 'PUT', body: { dividend_tax_rate: rate } });
+        if (data.success) {
+            showToast('Dividend tax rate set to ' + formatNumber(rate) + ' %', 'success');
+            closeModal('settings-modal');
+            await loadAllData();
+            if (drawerSymbol) renderDrawer(drawerSymbol);
+        } else showFieldError('settings-tax-rate', data.error || 'Could not save settings');
+    });
 }
 
 function openCreateDbModal() {
@@ -1159,6 +1332,7 @@ async function switchDatabase(dbPath) {
         closeDrawer();
         showToast('Switched to ' + dbPath.replace(/^data\//, '').replace(/\.db$/, ''), 'success');
         renderSkeletons();
+        historyCache.clear();
         await loadAllData();
     } else showToast(data.error || 'Could not switch database', 'error');
     await loadDatabases();
@@ -1179,6 +1353,7 @@ async function refreshPrices() {
             const failed = Object.keys(data.details || {}).filter(k => !data.details[k]);
             if (failed.length) showToast('Updated ' + data.updated + ' of ' + data.total + '. No price for ' + failed.join(', ') + ' – set it manually in the asset details.', 'error');
             else showToast('All ' + plural(data.total, 'price') + ' updated', 'success');
+            historyCache.clear();
             await loadAllData();
         } else showToast(data.error || 'Could not refresh prices', 'error');
     } finally {
@@ -1244,6 +1419,8 @@ function initActions() {
             renderChips();
             return;
         }
+        const rangeBtn = e.target.closest('.range-tab');
+        if (rangeBtn) { drawerRange = rangeBtn.dataset.range; renderDrawerChart(); return; }
         const pageBtn = e.target.closest('[data-page-num]');
         if (pageBtn && !pageBtn.disabled) { txCurrentPage = parseInt(pageBtn.dataset.pageNum, 10); renderTransactionsTable(); return; }
 
@@ -1295,6 +1472,8 @@ document.addEventListener('DOMContentLoaded', () => {
     bindForm('add-transaction-form', submitAddTransaction);
     bindForm('update-price-form', submitUpdatePrice);
     bindForm('create-db-form', submitCreateDb);
+    bindForm('settings-form', submitSettings);
+    $('#btn-settings').addEventListener('click', openSettingsModal);
 
     $('#btn-theme').addEventListener('click', toggleTheme);
     $('#btn-refresh').addEventListener('click', refreshPrices);

@@ -6,6 +6,7 @@ import pandas as pd
 import time
 import logging
 import re
+import threading
 from typing import Optional, List, Dict, Tuple
 
 # This script holds all backend functions for the investment book
@@ -25,7 +26,8 @@ def safe_print(msg):
 # ============== Constants ==============
 
 VALID_ASSET_TYPES = ('stock', 'etf', 'crypto', 'bond', 'commodity')
-VALID_TRANSACTION_TYPES = ('buy', 'sell', 'dividend', 'fee')
+# Dividends are not a transaction type: they are calculated from Yahoo payouts (see dividend_events)
+VALID_TRANSACTION_TYPES = ('buy', 'sell', 'fee')
 MAX_SYMBOL_LENGTH = 20
 MAX_NAME_LENGTH = 100
 MAX_PLATFORM_LENGTH = 100
@@ -36,6 +38,13 @@ PRICE_HISTORY_RETENTION_DAYS = 365
 CRYPTO_CACHE_TTL_SECONDS = 3600
 FX_CACHE_TTL_SECONDS = 900
 HOLDINGS_EPSILON = 1e-9
+DIVIDEND_SYNC_MAX_AGE_SECONDS = 24 * 3600
+SCHEMA_VERSION = 1
+
+# Per-database settings and their defaults.
+# Austria: 27.5 % KESt on dividends; foreign withholding tax is credited up to 15 %,
+# so the total burden is 27.5 % in the normal case.
+DEFAULT_SETTINGS = {'dividend_tax_rate': 27.5}
 
 # Fallback exchange rates (approximate, used only when API fails)
 FALLBACK_RATES = {
@@ -57,6 +66,26 @@ MINOR_UNIT_CURRENCIES = {
 # so per-instance caches would be thrown away immediately.
 _crypto_cache: Dict[str, object] = {'map': None, 'timestamp': None}
 _fx_cache: Dict[str, Tuple[float, float]] = {}
+# Daily EUR{CUR}=X closes for dividend conversion: currency -> (fetched_at, Series)
+_fx_history_cache: Dict[str, Tuple[float, 'pd.Series']] = {}
+
+# Market price history (charts). Key: (symbol, range) -> (expires_at, payload)
+_history_cache: Dict[Tuple[str, str], Tuple[float, Dict]] = {}
+_history_lock = threading.Lock()
+
+# CoinGecko's free tier allows only a few calls per minute: serialise and space them out
+_coingecko_lock = threading.Lock()
+_coingecko_last_call = [0.0]
+COINGECKO_MIN_INTERVAL = 1.2
+
+# Chart ranges: Yahoo period/interval, CoinGecko days, local cutoff and cache lifetime
+HISTORY_RANGES = {
+    '1d': {'yf_period': '1d', 'yf_interval': '5m', 'cg_days': 1, 'days': 1, 'ttl': 300},
+    '1w': {'yf_period': '5d', 'yf_interval': '30m', 'cg_days': 7, 'days': 7, 'ttl': 900},
+    '1m': {'yf_period': '1mo', 'yf_interval': '1h', 'cg_days': 30, 'days': 31, 'ttl': 3600},
+    '1y': {'yf_period': '1y', 'yf_interval': '1d', 'cg_days': 365, 'days': 366, 'ttl': 6 * 3600},
+}
+MAX_HISTORY_POINTS = 400
 
 PRIORITY_CRYPTO_MAPPING = {
     'BTC': 'bitcoin',
@@ -168,8 +197,78 @@ class InvestmentTracker:
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_price_history_date ON price_history(date)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_watchlist_asset ON watchlist(asset_symbol)')
 
+        # Dividend payouts per share from Yahoo, with the EUR multiplier on the ex-date
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS dividend_events (
+                asset_symbol TEXT NOT NULL,
+                ex_date TEXT NOT NULL,
+                amount_per_share REAL NOT NULL,
+                currency TEXT,
+                fx_to_eur REAL NOT NULL,
+                PRIMARY KEY (asset_symbol, ex_date),
+                FOREIGN KEY (asset_symbol) REFERENCES assets (symbol) ON DELETE CASCADE
+            )
+        ''')
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+        ''')
+        columns = {row[1] for row in cursor.execute("PRAGMA table_info(assets)")}
+        if 'dividends_synced_at' not in columns:
+            cursor.execute("ALTER TABLE assets ADD COLUMN dividends_synced_at TIMESTAMP")
+
+        self._migrate(cursor)
         conn.commit()
         conn.close()
+
+    def _migrate(self, cursor):
+        """One-time data migrations, tracked with PRAGMA user_version."""
+        version = cursor.execute("PRAGMA user_version").fetchone()[0]
+        if version < 1:
+            # Dividends are now calculated automatically: drop manually entered ones
+            cursor.execute("DELETE FROM transactions WHERE transaction_type = 'dividend'")
+            if cursor.rowcount:
+                safe_print(f"Removed {cursor.rowcount} manual dividend transaction(s): dividends are now automatic")
+        if version < SCHEMA_VERSION:
+            cursor.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    # ============== Settings ==============
+
+    def get_settings(self) -> Dict:
+        """All settings of this database, defaults filled in."""
+        conn = self._get_connection()
+        rows = dict(conn.execute("SELECT key, value FROM settings").fetchall())
+        conn.close()
+        settings = dict(DEFAULT_SETTINGS)
+        if 'dividend_tax_rate' in rows:
+            try:
+                settings['dividend_tax_rate'] = float(rows['dividend_tax_rate'])
+            except ValueError:
+                pass
+        return settings
+
+    def update_settings(self, values: Dict) -> bool:
+        """Update settings; currently only dividend_tax_rate (0-100 %)."""
+        self.last_error = None
+        if not isinstance(values, dict) or not values:
+            return self._fail("No settings given")
+        unknown = set(values) - set(DEFAULT_SETTINGS)
+        if unknown:
+            return self._fail(f"Unknown setting: {', '.join(sorted(unknown))}")
+        try:
+            rate = float(values['dividend_tax_rate'])
+        except (TypeError, ValueError):
+            return self._fail("Dividend tax rate must be a number")
+        if not 0 <= rate <= 100 or rate != rate:
+            return self._fail("Dividend tax rate must be between 0 and 100")
+        conn = self._get_connection()
+        conn.execute("INSERT INTO settings (key, value) VALUES ('dividend_tax_rate', ?) "
+                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (str(rate),))
+        conn.commit()
+        conn.close()
+        return True
 
     # ============== Input Validation ==============
 
@@ -308,6 +407,17 @@ class InvestmentTracker:
                 return None
         safe_print(f"All {max_retries} attempts failed for {url}")
         return None
+
+    def _coingecko_get(self, url: str, max_retries: int = 3) -> Optional[requests.Response]:
+        """GET a CoinGecko URL, at most one call per COINGECKO_MIN_INTERVAL across all threads."""
+        with _coingecko_lock:
+            wait = COINGECKO_MIN_INTERVAL - (time.time() - _coingecko_last_call[0])
+            if wait > 0:
+                time.sleep(wait)
+            try:
+                return self._fetch_with_backoff(url, max_retries=max_retries, initial_delay=5.0)
+            finally:
+                _coingecko_last_call[0] = time.time()
 
     # ============== Asset Operations ==============
 
@@ -546,6 +656,9 @@ class InvestmentTracker:
         # Clean up old price history
         self._cleanup_price_history()
 
+        # Pick up new dividend payouts (at most once a day per asset)
+        self.sync_all_dividends()
+
         return results
 
     def update_single_asset_price(self, symbol: str, asset_type: str = None) -> bool:
@@ -578,11 +691,7 @@ class InvestmentTracker:
 
         coin_id = crypto_map[symbol]
         url = f"https://api.coingecko.com/api/v3/simple/price?ids={coin_id}&vs_currencies=eur"
-
-        # Rate-limit CoinGecko free tier
-        time.sleep(1.2)
-
-        response = self._fetch_with_backoff(url, max_retries=3, initial_delay=5.0)
+        response = self._coingecko_get(url)
         if response is not None:
             data = response.json()
             if coin_id in data and 'eur' in data[coin_id]:
@@ -705,13 +814,321 @@ class InvestmentTracker:
         safe_print("Using fallback cryptocurrency list")
         return PRIORITY_CRYPTO_MAPPING.copy()
 
+    # ============== Market History (charts) ==============
+
+    def get_market_history(self, symbol: str, range_key: str = '1y') -> Optional[Dict]:
+        """Price history in EUR for a chart range ('1d', '1w', '1m', '1y').
+
+        Uses Yahoo Finance (stocks, ETFs, ...) or CoinGecko (crypto); falls back to the
+        prices stored by refreshes when no market data is available.
+        Returns {'symbol', 'range', 'source', 'points': [[epoch_ms, price_eur], ...]},
+        or None if the asset does not exist / the range is invalid (see last_error).
+        """
+        self.last_error = None
+        if range_key not in HISTORY_RANGES:
+            self._fail(f"Range must be one of: {', '.join(HISTORY_RANGES)}")
+            return None
+        asset = self.get_asset(symbol)
+        if asset is None:
+            self._fail(f"Asset {symbol} not found")
+            return None
+        symbol = asset['symbol']
+        spec = HISTORY_RANGES[range_key]
+        key = (symbol, range_key)
+
+        with _history_lock:
+            cached = _history_cache.get(key)
+        if cached and time.time() < cached[0]:
+            return cached[1]
+
+        points, source = [], None
+        try:
+            if asset['asset_type'] == 'crypto':
+                # Yahoo lists major coins in EUR (BTC-EUR) without CoinGecko's tight rate limit
+                points = self._fetch_stock_history(f'{symbol}-EUR', spec['yf_period'], spec['yf_interval'])
+                source = 'yahoo'
+                if len(points) < 2:
+                    points = self._fetch_crypto_history(symbol, spec['cg_days'])
+                    source = 'coingecko'
+            else:
+                points = self._fetch_stock_history(symbol, spec['yf_period'], spec['yf_interval'])
+                source = 'yahoo'
+        except Exception as e:
+            safe_print(f"History fetch failed for {symbol} ({range_key}): {e}")
+            points = []
+
+        ttl = spec['ttl']
+        if len(points) < 2:
+            points = self._local_history(symbol, spec['days'])
+            source = 'local'
+            ttl = 120   # don't keep a fallback for long: market data may come back
+
+        payload = {'symbol': symbol, 'range': range_key, 'source': source,
+                   'points': self._downsample(points, MAX_HISTORY_POINTS)}
+        with _history_lock:
+            _history_cache[key] = (time.time() + ttl, payload)
+        return payload
+
+    def _fetch_stock_history(self, symbol: str, period: str, interval: str) -> List[List[float]]:
+        """Yahoo Finance history converted to EUR (at today's exchange rate)."""
+        ticker = yf.Ticker(symbol)
+        hist = ticker.history(period=period, interval=interval)
+        if hist is None or hist.empty:
+            return []
+        try:
+            currency = ticker.fast_info['currency']
+        except Exception:
+            currency = (ticker.info or {}).get('currency')
+
+        divisor = 1.0
+        if currency in MINOR_UNIT_CURRENCIES:
+            currency, divisor = MINOR_UNIT_CURRENCIES[currency]
+        rate = 1.0 if not currency or currency.upper() == 'EUR' else self._get_exchange_rate(currency)
+        if rate is None:
+            return []
+
+        points = []
+        for ts, close in hist['Close'].items():
+            if close is None or pd.isna(close) or close <= 0:
+                continue
+            points.append([int(pd.Timestamp(ts).timestamp() * 1000), round(float(close) / divisor * rate, 8)])
+        return points
+
+    def _fetch_crypto_history(self, symbol: str, days: int) -> List[List[float]]:
+        """CoinGecko market chart in EUR."""
+        crypto_map = self.get_available_crypto_symbols()
+        coin_id = crypto_map.get(symbol)
+        if not coin_id:
+            return []
+        url = f"https://api.coingecko.com/api/v3/coins/{coin_id}/market_chart?vs_currency=eur&days={days}"
+        response = self._coingecko_get(url, max_retries=1)   # charts: fail fast, fall back to local
+        if response is None:
+            return []
+        prices = response.json().get('prices') or []
+        return [[int(t), float(v)] for t, v in prices if v is not None and v > 0]
+
+    def _local_history(self, symbol: str, days: int) -> List[List[float]]:
+        """Prices recorded by refreshes / manual updates within the last `days` days."""
+        cutoff = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)).strftime('%Y-%m-%d %H:%M:%S')
+        conn = self._get_connection()
+        rows = conn.execute(
+            "SELECT date, price FROM price_history WHERE asset_symbol = ? AND date >= ? ORDER BY date ASC",
+            (symbol, cutoff)).fetchall()
+        conn.close()
+        points = []
+        for date_str, price in rows:
+            try:
+                dt = datetime.datetime.fromisoformat(str(date_str))
+            except ValueError:
+                continue
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)   # CURRENT_TIMESTAMP is UTC
+            points.append([int(dt.timestamp() * 1000), float(price)])
+        return points
+
+    @staticmethod
+    def _downsample(points: List[List[float]], max_points: int) -> List[List[float]]:
+        """Keep at most max_points evenly spaced points (always keeps the last one)."""
+        if len(points) <= max_points:
+            return points
+        step = len(points) / max_points
+        sampled = [points[int(i * step)] for i in range(max_points - 1)]
+        sampled.append(points[-1])
+        return sampled
+
+    # ============== Dividends ==============
+
+    def sync_dividends(self, symbol: str) -> bool:
+        """Fetch the dividend history of one asset from Yahoo Finance and store it.
+
+        Crypto never pays dividends; accumulating funds simply have no events.
+        Returns False (see last_error) when the data could not be fetched.
+        """
+        asset = self.get_asset(symbol)
+        if asset is None:
+            return self._fail(f"Asset {symbol} not found")
+        symbol = asset['symbol']
+        events = []
+        if asset['asset_type'] != 'crypto':
+            try:
+                ticker = yf.Ticker(symbol)
+                divs = ticker.dividends
+                if divs is not None and not divs.empty:
+                    try:
+                        currency = ticker.fast_info['currency']
+                    except Exception:
+                        currency = (ticker.info or {}).get('currency')
+                    events = self._dividend_events_in_eur(divs, currency)
+                    if events is None:
+                        return self._fail(f"No exchange rate for {symbol}'s dividend currency ({currency})")
+            except Exception as e:
+                return self._fail(f"Could not fetch dividends for {symbol}: {e}")
+
+        conn = self._get_connection()
+        conn.executemany('''
+            INSERT INTO dividend_events (asset_symbol, ex_date, amount_per_share, currency, fx_to_eur)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(asset_symbol, ex_date) DO UPDATE SET
+                amount_per_share = excluded.amount_per_share,
+                currency = excluded.currency,
+                fx_to_eur = excluded.fx_to_eur
+        ''', [(symbol, *e) for e in events])
+        conn.execute("UPDATE assets SET dividends_synced_at = CURRENT_TIMESTAMP WHERE symbol = ?", (symbol,))
+        conn.commit()
+        conn.close()
+        return True
+
+    def _dividend_events_in_eur(self, divs: 'pd.Series', currency: Optional[str]) -> Optional[List[tuple]]:
+        """(ex_date, amount_per_share, currency, fx_to_eur) rows; fx at the ex-date."""
+        divisor, major = 1.0, currency
+        if currency in MINOR_UNIT_CURRENCIES:
+            major, divisor = MINOR_UNIT_CURRENCIES[currency]
+        fx_series = None
+        if major and major.upper() != 'EUR':
+            fx_series = self._get_fx_history(major.upper())
+            current = self._get_exchange_rate(major)
+            if fx_series is None and current is None:
+                return None
+
+        rows = []
+        for ts, amount in divs.items():
+            if amount is None or pd.isna(amount) or amount <= 0:
+                continue
+            ex_date = pd.Timestamp(ts).strftime('%Y-%m-%d')
+            fx = 1.0
+            if major and major.upper() != 'EUR':
+                fx = None
+                if fx_series is not None:
+                    quote = fx_series.asof(pd.Timestamp(ex_date))   # last close on or before ex-date
+                    if pd.isna(quote) and len(fx_series):
+                        quote = fx_series.iloc[0]                   # ex-date before the FX history
+                    if quote and not pd.isna(quote) and quote > 0:
+                        fx = 1.0 / float(quote)
+                if fx is None:
+                    fx = current
+            rows.append((ex_date, float(amount), currency, fx / divisor))
+        return rows
+
+    def _get_fx_history(self, currency: str) -> Optional['pd.Series']:
+        """Daily EUR{CUR}=X closes (units of CUR per EUR), indexed by naive date."""
+        cached = _fx_history_cache.get(currency)
+        if cached and time.time() - cached[0] < DIVIDEND_SYNC_MAX_AGE_SECONDS:
+            return cached[1]
+        try:
+            hist = yf.Ticker(f'EUR{currency}=X').history(period='max', interval='1d')
+        except Exception as e:
+            safe_print(f"FX history fetch failed for {currency}: {e}")
+            return None
+        if hist is None or hist.empty:
+            return None
+        series = hist['Close'].dropna()
+        series = series[series > 0]
+        idx = pd.DatetimeIndex(series.index)
+        if idx.tz is not None:
+            idx = idx.tz_localize(None)
+        series.index = idx.normalize()
+        series = series[~series.index.duplicated(keep='last')].sort_index()
+        _fx_history_cache[currency] = (time.time(), series)
+        return series
+
+    def sync_all_dividends(self, force: bool = False) -> Dict[str, bool]:
+        """Sync dividends of all non-crypto assets with transactions (stale ones only unless force)."""
+        conn = self._get_connection()
+        rows = conn.execute('''
+            SELECT a.symbol, a.dividends_synced_at FROM assets a
+            WHERE a.asset_type != 'crypto'
+              AND EXISTS (SELECT 1 FROM transactions t WHERE t.asset_symbol = a.symbol)
+        ''').fetchall()
+        conn.close()
+        results = {}
+        now = datetime.datetime.now(datetime.timezone.utc)
+        for symbol, synced_at in rows:
+            if not force and synced_at:
+                try:
+                    last = datetime.datetime.fromisoformat(str(synced_at)).replace(tzinfo=datetime.timezone.utc)
+                    if (now - last).total_seconds() < DIVIDEND_SYNC_MAX_AGE_SECONDS:
+                        continue
+                except ValueError:
+                    pass
+            results[symbol] = self.sync_dividends(symbol)
+        return results
+
+    def get_dividend_payouts(self, symbol: str = None) -> List[Dict]:
+        """Dividends received: per ex-date event, shares held before the ex-date x payout.
+
+        gross_eur = shares x amount_per_share x fx_to_eur; tax_eur = gross x tax rate; net = gross - tax.
+        Newest first. Recomputed from transactions on every call, so backdated trades count.
+        """
+        rate = self.get_settings()['dividend_tax_rate'] / 100.0
+        today = datetime.date.today().isoformat()
+        conn = self._get_connection()
+        params = [today]
+        where = "WHERE ex_date <= ?"
+        if symbol:
+            where += " AND asset_symbol = ?"
+            params.append(symbol.strip().upper())
+        events = conn.execute(f'''
+            SELECT asset_symbol, ex_date, amount_per_share, currency, fx_to_eur
+            FROM dividend_events {where} ORDER BY asset_symbol, ex_date
+        ''', params).fetchall()
+        tx_where = "WHERE transaction_type IN ('buy', 'sell')"
+        tx_params = []
+        if symbol:
+            tx_where += " AND asset_symbol = ?"
+            tx_params.append(symbol.strip().upper())
+        trades = conn.execute(f'''
+            SELECT asset_symbol, substr(transaction_date, 1, 10), transaction_type, amount
+            FROM transactions {tx_where} ORDER BY asset_symbol, transaction_date
+        ''', tx_params).fetchall()
+        names = dict(conn.execute("SELECT symbol, name FROM assets").fetchall())
+        conn.close()
+
+        by_symbol: Dict[str, List[tuple]] = {}
+        for sym, date, tx_type, amount in trades:
+            by_symbol.setdefault(sym, []).append((date, amount if tx_type == 'buy' else -amount))
+
+        payouts = []
+        for sym, ex_date, per_share, currency, fx in events:
+            shares = sum(qty for date, qty in by_symbol.get(sym, ()) if date < ex_date)
+            if shares <= HOLDINGS_EPSILON:
+                continue
+            gross = round(shares * per_share * fx, 2)
+            tax = round(gross * rate, 2)          # net = gross - tax exactly, in cents
+            payouts.append({
+                'asset_symbol': sym, 'asset_name': names.get(sym, sym), 'ex_date': ex_date,
+                'shares': shares, 'amount_per_share': per_share, 'currency': currency,
+                'gross_eur': gross, 'tax_eur': tax, 'net_eur': round(gross - tax, 2),
+            })
+        payouts.sort(key=lambda p: (p['ex_date'], p['asset_symbol']), reverse=True)
+        return payouts
+
+    def get_income_summary(self) -> Dict:
+        """Dividend and fee totals over all assets, including closed positions."""
+        payouts = self.get_dividend_payouts()
+        conn = self._get_connection()
+        fees = conn.execute("SELECT COALESCE(SUM(total_value + fees), 0) FROM transactions "
+                            "WHERE transaction_type = 'fee'").fetchone()[0]
+        conn.close()
+        by_year: Dict[str, float] = {}
+        for p in payouts:
+            year = p['ex_date'][:4]
+            by_year[year] = round(by_year.get(year, 0.0) + p['net_eur'], 2)
+        return {
+            'dividends_net': round(sum(p['net_eur'] for p in payouts), 2),
+            'dividends_gross': round(sum(p['gross_eur'] for p in payouts), 2),
+            'tax': round(sum(p['tax_eur'] for p in payouts), 2),
+            'fees': round(float(fees), 2),
+            'tax_rate': self.get_settings()['dividend_tax_rate'],
+            'by_year': by_year,
+        }
+
     # ============== Portfolio ==============
 
     def get_portfolio_summary(self) -> List[Dict]:
         """Get a summary of currently held positions with P&L.
 
         total_invested  = buys (incl. fees) - sell proceeds (after fees)
-        dividends       = dividend income (after fees)
+        dividends       = automatic dividend payouts, net of tax (see get_dividend_payouts)
         other_fees      = standalone fee transactions (incl. their fees)
         profit_loss     = current_value + dividends - other_fees - total_invested
         """
@@ -726,8 +1143,6 @@ class InvestmentTracker:
                 COALESCE(SUM(CASE WHEN t.transaction_type = 'buy' THEN t.total_value + t.fees
                                  WHEN t.transaction_type = 'sell' THEN -(t.total_value - t.fees)
                                  ELSE 0 END), 0) as total_invested,
-                COALESCE(SUM(CASE WHEN t.transaction_type = 'dividend' THEN t.total_value - t.fees
-                                 ELSE 0 END), 0) as dividends,
                 COALESCE(SUM(CASE WHEN t.transaction_type = 'fee' THEN t.total_value + t.fees
                                  ELSE 0 END), 0) as other_fees
             FROM assets a
@@ -742,6 +1157,10 @@ class InvestmentTracker:
         if df.empty:
             return []
 
+        net_by_symbol: Dict[str, float] = {}
+        for p in self.get_dividend_payouts():
+            net_by_symbol[p['asset_symbol']] = net_by_symbol.get(p['asset_symbol'], 0.0) + p['net_eur']
+        df['dividends'] = df['symbol'].map(lambda sym: round(net_by_symbol.get(sym, 0.0), 2))
         df['current_value'] = df['total_amount'] * df['current_price']
         df['has_price'] = df['current_price'] > 0
         df['profit_loss'] = df['current_value'] + df['dividends'] - df['other_fees'] - df['total_invested']

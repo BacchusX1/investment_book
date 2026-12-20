@@ -416,7 +416,7 @@ td.empty-cell { height: auto; padding: 0; }
 .checkbox input { width: 16px; height: 16px; accent-color: var(--accent); }
 
 /* Segmented control (transaction type) */
-.segmented { display: grid; grid-template-columns: repeat(4, 1fr); padding: 3px; gap: 3px; background: var(--surface-2); border: 1px solid var(--border-strong); border-radius: var(--r-md); }
+.segmented { display: grid; grid-template-columns: repeat(3, 1fr); padding: 3px; gap: 3px; background: var(--surface-2); border: 1px solid var(--border-strong); border-radius: var(--r-md); }
 .segmented input { position: absolute; opacity: 0; pointer-events: none; }
 .segmented label {
     height: 32px; display: grid; place-items: center; border-radius: 7px;
@@ -471,8 +471,8 @@ td.empty-cell { height: auto; padding: 0; }
 .modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 14px 20px; border-top: 1px solid var(--border); }
 
 /* ---------- Drawer (asset details) ---------- */
-.drawer-backdrop { position: fixed; inset: 0; z-index: 90; background: var(--overlay); opacity: 0; visibility: hidden; transition: opacity var(--t-base) var(--ease), visibility var(--t-base); }
-.drawer-backdrop.open { opacity: 1; visibility: visible; }
+.drawer-backdrop { position: fixed; inset: 0; z-index: 90; background: transparent; visibility: hidden; }  /* invisible: page stays as is, click outside closes the panel */
+.drawer-backdrop.open { visibility: visible; }
 .drawer {
     position: fixed; top: 0; right: 0; bottom: 0; z-index: 95;
     width: min(480px, 100vw); display: flex; flex-direction: column;
@@ -502,6 +502,25 @@ td.empty-cell { height: auto; padding: 0; }
 .chart .area { fill: var(--accent-soft); stroke: none; }
 .chart .cursor-line { stroke: var(--text-3); stroke-width: 1; stroke-dasharray: 3 3; }
 .chart .cursor-dot { fill: var(--accent-text); stroke: var(--surface); stroke-width: 2; }
+/* Range tabs above the price chart */
+.range-tabs { display: inline-flex; padding: 2px; gap: 2px; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--r-sm); }
+.range-tab {
+    min-width: 36px; height: 26px; padding: 0 8px; border-radius: 4px;
+    font-size: 12px; font-weight: 500; color: var(--text-2);
+    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+}
+.range-tab:hover { color: var(--text); }
+.range-tab[aria-pressed="true"] { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2); }
+.chart-meta { display: flex; justify-content: space-between; gap: 8px; margin-top: 6px; font-size: 12px; color: var(--text-3); }
+
+/* 1Y sparkline in the holdings table */
+.spark { display: inline-block; width: 96px; height: 28px; vertical-align: middle; }
+.spark svg { display: block; width: 96px; height: 28px; overflow: visible; }
+.spark path { fill: none; stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; }
+.spark.pos path { stroke: var(--pos); }
+.spark.neg path { stroke: var(--neg); }
+.spark .skeleton { height: 8px; width: 96px; margin-top: 10px; }
+
 .chart-empty { padding: 24px 16px; text-align: center; color: var(--text-3); font-size: 13px; background: var(--surface-2); border-radius: var(--r-md); }
 
 .tooltip {
@@ -593,3 +612,23 @@ td.empty-cell { height: auto; padding: 0; }
 @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
 }
+
+/* "auto" marker on calculated dividend rows */
+.tag-auto {
+    display: inline-block; margin-left: 4px; padding: 0 5px; border-radius: 4px;
+    font-size: 10.5px; font-weight: 600; letter-spacing: 0.02em; line-height: 16px;
+    color: var(--text-2); border: 1px solid var(--border-strong); vertical-align: middle;
+}
+
+/* Dividend totals above the payout list; older payouts folded away */
+.stats.stats-3 { grid-template-columns: repeat(3, 1fr); margin-bottom: 10px; }
+details.more { margin-top: 8px; }
+details.more > summary {
+    cursor: pointer; width: fit-content; padding: 4px 2px; font-size: 13px; color: var(--accent-text);
+    list-style: none;
+}
+details.more > summary::-webkit-details-marker { display: none; }
+details.more > summary::before { content: '▸ '; }
+details.more[open] > summary::before { content: '▾ '; }
+details.more > summary:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; border-radius: 4px; }
+details.more > .tx-list { margin-top: 8px; }

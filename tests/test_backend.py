@@ -235,11 +235,11 @@ class TestTransactionOperations(unittest.TestCase):
         self.assertTrue(self.tracker.delete_transaction(txns[0]['id']))
         self.assertEqual(len(self.tracker.get_transactions()), 0)
 
-    def test_dividend_and_fee_transactions(self):
-        self.assertTrue(self.tracker.add_transaction('AAPL', 'dividend', 50, 1.0))
+    def test_fee_transaction_and_manual_dividend_rejected(self):
         self.assertTrue(self.tracker.add_transaction('AAPL', 'fee', 1, 10.0))
-        txns = self.tracker.get_transactions()
-        self.assertEqual(len(txns), 2)
+        self.assertFalse(self.tracker.add_transaction('AAPL', 'dividend', 50, 1.0))
+        self.assertIn('buy, sell, fee', self.tracker.last_error)
+        self.assertEqual(len(self.tracker.get_transactions()), 1)
 
 
 class TestPortfolioSummary(unittest.TestCase):
@@ -526,15 +526,15 @@ class TestDataIntegrityRegressions(unittest.TestCase):
         self.assertAlmostEqual(asset['current_price'], 120.0)
 
     def test_dividends_and_fees_count_in_pnl(self):
-        self.tracker.add_transaction('AAPL', 'buy', 10, 100.0, fees=5.0)
-        self.tracker.add_transaction('AAPL', 'dividend', 10, 2.0, fees=1.0)   # +19
+        self.tracker.add_transaction('AAPL', 'buy', 10, 100.0, fees=5.0, transaction_date='2024-01-02')
+        _insert_dividend(self.db_path, 'AAPL', '2024-05-10', 2.0)            # 20 gross, 27.5 % tax -> 14.5
         self.tracker.add_transaction('AAPL', 'fee', 1, 3.0)                   # -3
         self.tracker.update_asset_values_manually('AAPL', 110.0)
         row = self.tracker.get_portfolio_summary()[0]
         self.assertAlmostEqual(row['total_invested'], 1005.0)
-        self.assertAlmostEqual(row['dividends'], 19.0)
+        self.assertAlmostEqual(row['dividends'], 14.5)
         self.assertAlmostEqual(row['other_fees'], 3.0)
-        self.assertAlmostEqual(row['profit_loss'], 1100.0 + 19.0 - 3.0 - 1005.0)
+        self.assertAlmostEqual(row['profit_loss'], 1100.0 + 14.5 - 3.0 - 1005.0)
 
     def test_cannot_delete_buy_needed_by_sell(self):
         self.tracker.add_transaction('AAPL', 'buy', 10, 100.0)
@@ -573,6 +573,226 @@ class TestDataIntegrityRegressions(unittest.TestCase):
         self.tracker.add_transaction('AAPL', 'buy', 0.3, 100.0)
         self.tracker.add_transaction('AAPL', 'sell', 0.6, 100.0)
         self.assertEqual(self.tracker.get_portfolio_summary(), [])
+
+
+
+def _insert_dividend(db_path, symbol, ex_date, per_share, currency='EUR', fx=1.0):
+    conn = sqlite3.connect(db_path)
+    conn.execute("INSERT INTO dividend_events VALUES (?, ?, ?, ?, ?)", (symbol, ex_date, per_share, currency, fx))
+    conn.commit()
+    conn.close()
+
+
+class TestDividends(unittest.TestCase):
+    """Automatic dividends: holdings on the ex-date x payout, EUR conversion, tax."""
+
+    def setUp(self):
+        self.tracker, self.db_path = _make_tracker()
+        backend._fx_history_cache.clear()
+        self.tracker.add_asset('AAPL', 'Apple', 'stock', fetch_price=False)
+
+    def tearDown(self):
+        backend._fx_history_cache.clear()
+        os.unlink(self.db_path)
+
+    def test_holdings_on_ex_date(self):
+        t = self.tracker
+        t.add_transaction('AAPL', 'buy', 10, 100.0, transaction_date='2024-01-10')
+        t.add_transaction('AAPL', 'buy', 5, 100.0, transaction_date='2024-03-01')   # on the ex-date: not entitled
+        t.add_transaction('AAPL', 'sell', 15, 100.0, transaction_date='2024-06-01')
+        for d in ('2023-12-01', '2024-03-01', '2024-04-01', '2024-07-01'):
+            _insert_dividend(self.db_path, 'AAPL', d, 1.0)
+        got = {p['ex_date']: p['shares'] for p in t.get_dividend_payouts()}
+        self.assertEqual(got, {'2024-03-01': 10, '2024-04-01': 15})
+
+    def test_tax_rate_applied_and_changeable(self):
+        self.tracker.add_transaction('AAPL', 'buy', 10, 100.0, transaction_date='2024-01-10')
+        _insert_dividend(self.db_path, 'AAPL', '2024-02-01', 1.0, 'USD', 0.9)
+        p = self.tracker.get_dividend_payouts()[0]
+        self.assertEqual((p['gross_eur'], p['tax_eur'], p['net_eur']), (9.0, 2.48, 6.52))   # 27.5 % KESt
+        self.assertTrue(self.tracker.update_settings({'dividend_tax_rate': 0}))
+        self.assertEqual(self.tracker.get_dividend_payouts()[0]['net_eur'], 9.0)
+
+    def test_settings_validation(self):
+        self.assertEqual(self.tracker.get_settings()['dividend_tax_rate'], 27.5)
+        self.assertFalse(self.tracker.update_settings({'dividend_tax_rate': 120}))
+        self.assertFalse(self.tracker.update_settings({'dividend_tax_rate': 'abc'}))
+        self.assertFalse(self.tracker.update_settings({'colour': 'red'}))
+        self.assertEqual(self.tracker.get_settings()['dividend_tax_rate'], 27.5)
+
+    def test_income_includes_closed_positions(self):
+        self.tracker.add_transaction('AAPL', 'buy', 10, 100.0, transaction_date='2024-01-10')
+        self.tracker.add_transaction('AAPL', 'sell', 10, 100.0, transaction_date='2024-06-01')
+        _insert_dividend(self.db_path, 'AAPL', '2024-02-01', 1.0)
+        self.assertEqual(self.tracker.get_portfolio_summary(), [])
+        income = self.tracker.get_income_summary()
+        self.assertEqual(income['dividends_gross'], 10.0)
+        self.assertEqual(income['by_year'], {'2024': 7.25})
+
+    @staticmethod
+    def _ticker(divs, currency):
+        import pandas as pd
+        ticker = MagicMock()
+        ticker.dividends = pd.Series(list(divs.values()),
+                                     index=pd.DatetimeIndex(list(divs.keys())).tz_localize('Europe/London'))
+        ticker.fast_info = {'currency': currency}
+        return ticker
+
+    @staticmethod
+    def _fx(closes):
+        import pandas as pd
+        fx = MagicMock()
+        fx.history.return_value = pd.DataFrame({'Close': list(closes.values())},
+                                               index=pd.DatetimeIndex(list(closes.keys())))
+        return fx
+
+    @patch('backend.yf.Ticker')
+    def test_sync_converts_pence_with_ex_date_rate(self, mock_ticker):
+        self.tracker.add_asset('VOD.L', 'Vodafone', 'stock', fetch_price=False)
+        self.tracker.add_transaction('VOD.L', 'buy', 100, 1.0, transaction_date='2024-01-02')
+        tickers = {
+            'VOD.L': self._ticker({'2024-06-06': 4.5, '2024-11-21': 2.0}, 'GBp'),
+            'EURGBP=X': self._fx({'2024-06-05': 0.85, '2024-11-20': 0.90}),   # GBP per EUR
+        }
+        mock_ticker.side_effect = lambda sym: tickers[sym]
+        self.assertTrue(self.tracker.sync_dividends('VOD.L'))
+        payouts = {p['ex_date']: p['gross_eur'] for p in self.tracker.get_dividend_payouts('VOD.L')}
+        # 100 x 4.5 pence = 4.50 GBP / 0.85 = 5.29 EUR; 2.00 GBP / 0.90 = 2.22 EUR
+        self.assertEqual(payouts, {'2024-06-06': 5.29, '2024-11-21': 2.22})
+        self.assertIsNotNone(self.tracker.get_asset('VOD.L')['dividends_synced_at'])
+
+    @patch('backend.yf.Ticker')
+    def test_sync_skips_crypto_and_accumulating(self, mock_ticker):
+        import pandas as pd
+        self.tracker.add_asset('BTC', 'Bitcoin', 'crypto', fetch_price=False)
+        self.assertTrue(self.tracker.sync_dividends('BTC'))
+        mock_ticker.assert_not_called()
+        acc = MagicMock()
+        acc.dividends = pd.Series(dtype=float)
+        mock_ticker.return_value = acc
+        self.assertTrue(self.tracker.sync_dividends('AAPL'))
+        self.assertEqual(self.tracker.get_dividend_payouts(), [])
+
+    @patch.object(InvestmentTracker, 'sync_dividends', return_value=True)
+    def test_sync_all_only_stale_assets_with_trades(self, mock_sync):
+        self.tracker.add_asset('MSFT', 'Microsoft', 'stock', fetch_price=False)   # no trades: skipped
+        self.tracker.add_transaction('AAPL', 'buy', 1, 1.0)
+        self.tracker.sync_all_dividends()
+        mock_sync.assert_called_once_with('AAPL')
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("UPDATE assets SET dividends_synced_at = CURRENT_TIMESTAMP")
+        conn.commit(); conn.close()
+        mock_sync.reset_mock()
+        self.tracker.sync_all_dividends()
+        mock_sync.assert_not_called()
+
+    def test_migration_deletes_manual_dividends_once(self):
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("INSERT INTO transactions (asset_symbol, transaction_type, amount, price_per_unit, total_value) "
+                     "VALUES ('AAPL', 'dividend', 10, 1, 10)")
+        conn.execute("PRAGMA user_version = 0")
+        conn.commit(); conn.close()
+        InvestmentTracker(self.db_path)
+        conn = sqlite3.connect(self.db_path)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0], 0)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], backend.SCHEMA_VERSION)
+        # Already migrated: a later open runs nothing again
+        conn.execute("INSERT INTO transactions (asset_symbol, transaction_type, amount, price_per_unit, total_value) "
+                     "VALUES ('AAPL', 'buy', 1, 1, 1)")
+        conn.commit(); conn.close()
+        InvestmentTracker(self.db_path)
+        conn = sqlite3.connect(self.db_path)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0], 1)
+        conn.close()
+
+    def test_delete_asset_removes_its_dividends(self):
+        self.tracker.add_transaction('AAPL', 'buy', 1, 1.0, transaction_date='2024-01-02')
+        _insert_dividend(self.db_path, 'AAPL', '2024-02-01', 1.0)
+        self.assertTrue(self.tracker.delete_asset('AAPL'))
+        conn = sqlite3.connect(self.db_path)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM dividend_events").fetchone()[0], 0)
+        conn.close()
+
+
+class TestMarketHistory(unittest.TestCase):
+    """Chart history: Yahoo / CoinGecko / local fallback, EUR conversion, caching."""
+
+    def setUp(self):
+        self.tracker, self.db_path = _make_tracker()
+        backend._history_cache.clear()
+        self.tracker.add_asset('VOD.L', 'Vodafone', 'stock', fetch_price=False)
+        self.tracker.add_asset('BTC', 'Bitcoin', 'crypto', fetch_price=False)
+        self.tracker.add_asset('MANUAL', 'Manual', 'stock', fetch_price=False)
+
+    def tearDown(self):
+        backend._history_cache.clear()
+        os.unlink(self.db_path)
+
+    @staticmethod
+    def _yahoo(closes, currency):
+        import pandas as pd
+        idx = pd.date_range('2026-01-01', periods=len(closes), freq='D', tz='Europe/London')
+        ticker = MagicMock()
+        ticker.history.return_value = pd.DataFrame({'Close': closes}, index=idx)
+        ticker.fast_info = {'currency': currency}
+        return ticker
+
+    @patch.object(InvestmentTracker, '_get_exchange_rate', return_value=1.2)
+    @patch('backend.yf.Ticker')
+    def test_stock_history_converted_from_pence(self, mock_ticker, mock_rate):
+        mock_ticker.return_value = self._yahoo([100.0, 110.0, 120.0], 'GBp')
+        h = self.tracker.get_market_history('VOD.L', '1y')
+        self.assertEqual(h['source'], 'yahoo')
+        self.assertEqual([round(p[1], 4) for p in h['points']], [1.2, 1.32, 1.44])
+        mock_ticker.return_value.history.assert_called_with(period='1y', interval='1d')
+
+    @patch('backend.yf.Ticker')
+    def test_history_is_cached(self, mock_ticker):
+        mock_ticker.return_value = self._yahoo([1.0, 2.0], 'EUR')
+        self.tracker.get_market_history('VOD.L', '1m')
+        self.tracker.get_market_history('VOD.L', '1m')
+        self.assertEqual(mock_ticker.return_value.history.call_count, 1)
+
+    @patch('backend.yf.Ticker')
+    def test_crypto_uses_yahoo_eur_pair_first(self, mock_ticker):
+        mock_ticker.return_value = self._yahoo([40000.0, 41000.0], 'EUR')
+        h = self.tracker.get_market_history('BTC', '1d')
+        self.assertEqual(h['source'], 'yahoo')
+        mock_ticker.assert_called_with('BTC-EUR')
+
+    @patch.object(InvestmentTracker, '_coingecko_get')
+    @patch('backend.yf.Ticker')
+    def test_crypto_falls_back_to_coingecko(self, mock_ticker, mock_cg):
+        mock_ticker.return_value = self._yahoo([], 'EUR')
+        resp = MagicMock()
+        resp.json.return_value = {'prices': [[1000, 1.0], [2000, 2.0], [3000, 3.0]]}
+        mock_cg.return_value = resp
+        with patch.object(InvestmentTracker, 'get_available_crypto_symbols', return_value={'BTC': 'bitcoin'}):
+            h = self.tracker.get_market_history('BTC', '1w')
+        self.assertEqual(h['source'], 'coingecko')
+        self.assertEqual(h['points'], [[1000, 1.0], [2000, 2.0], [3000, 3.0]])
+        self.assertIn('days=7', mock_cg.call_args[0][0])
+
+    @patch('backend.yf.Ticker')
+    def test_falls_back_to_recorded_prices(self, mock_ticker):
+        mock_ticker.return_value = self._yahoo([], 'EUR')
+        self.tracker.update_asset_values_manually('MANUAL', 10.0)
+        self.tracker.update_asset_values_manually('MANUAL', 12.0)
+        h = self.tracker.get_market_history('MANUAL', '1w')
+        self.assertEqual(h['source'], 'local')
+        self.assertEqual([p[1] for p in h['points']], [10.0, 12.0])
+
+    def test_invalid_range_and_unknown_asset(self):
+        self.assertIsNone(self.tracker.get_market_history('VOD.L', '5y'))
+        self.assertIn('Range', self.tracker.last_error)
+        self.assertIsNone(self.tracker.get_market_history('NOPE', '1y'))
+        self.assertIn('not found', self.tracker.last_error)
+
+    def test_downsample_keeps_last_point(self):
+        pts = [[i, float(i)] for i in range(1000)]
+        out = InvestmentTracker._downsample(pts, 400)
+        self.assertEqual(len(out), 400)
+        self.assertEqual(out[-1], [999, 999.0])
 
 
 if __name__ == '__main__':
